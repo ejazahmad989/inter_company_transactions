@@ -219,12 +219,75 @@ def prepare_remote_payload(doc, target_company):
 	return payload
 
 
+def _validate_remote_url_ssrf(site_url):
+	"""Validate URL scheme (http/https) and reject loopback/private/link-local/metadata/reserved hosts."""
+	cleaned = (site_url or "").strip().rstrip("/")
+	parsed = urllib.parse.urlparse(cleaned)
+	scheme = (parsed.scheme or "").lower()
+	hostname = parsed.hostname
+	if not scheme or not parsed.netloc or not hostname or scheme not in ("http", "https"):
+		frappe.throw(_("Invalid remote site URL. Only valid http:// or https:// URLs are allowed."))
+	port = parsed.port or (443 if scheme == "https" else 80)
+	try:
+		addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+	except (socket.gaierror, ValueError) as e:
+		frappe.throw(_("DNS lookup failed for remote host '{0}': {1}").format(hostname, e))
+	if not addr_infos:
+		frappe.throw(_("No address records returned for remote host '{0}'.").format(hostname))
+	blocked_ips = []
+	for _fam, _stype, _proto, _canon, sockaddr in addr_infos:
+		is_blocked, norm_ip = _is_blocked_ssrf_ip(sockaddr[0])
+		if is_blocked and norm_ip not in blocked_ips:
+			blocked_ips.append(norm_ip)
+	if blocked_ips:
+		frappe.throw(
+			_("Blocked connection to non-public or internal IP address(es): {0}").format(", ".join(blocked_ips))
+		)
+	return cleaned
+
+
+class _NoSSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+	"""Prevent HTTP redirects from bouncing outbound requests to internal/private hosts."""
+
+	def redirect_request(self, req, fp, code, msg, headers, newurl):
+		_validate_remote_url_ssrf(newurl)
+		return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_strict_ssl_context():
+	"""Always enforce strict TLS certificate and hostname verification."""
+	return ssl.create_default_context()
+
+
+def _safe_urlopen(req, timeout=15, context=None):
+	"""Execute HTTP(S) request with SSRF-safe redirect handling and strict TLS verification."""
+	_validate_remote_url_ssrf(req.full_url)
+	ssl_ctx = context or _build_strict_ssl_context()
+	https_handler = urllib.request.HTTPSHandler(context=ssl_ctx)
+	opener = urllib.request.build_opener(https_handler, _NoSSRFRedirectHandler)
+	return opener.open(req, timeout=timeout)
+
+
+def _require_hmac_secret(remote_site):
+	"""Require a configured non-empty HMAC secret for outbound federated sync requests."""
+	secret = ((remote_site or {}).get("hmac_secret") or "").strip()
+	if not secret:
+		frappe.throw(
+			_("HMAC Secret is required on Remote Site configuration for '{0}' before sending federated requests.").format(
+				(remote_site or {}).get("company_name") or (remote_site or {}).get("site_url") or _("Unknown")
+			),
+			title=_("HMAC Secret Required"),
+		)
+	return secret
+
+
 def push_document_to_remote_site(doc, target_company, remote_site):
 	"""
 	Dispatches transaction payload via REST API to a remote ERPNext instance.
 	Records transaction reference or queues for automated background retry if offline.
 	"""
-	site_url = remote_site["site_url"]
+	site_url = _validate_remote_url_ssrf(remote_site["site_url"])
+	hmac_secret = _require_hmac_secret(remote_site)
 	endpoint = f"{site_url}/api/method/inter_company_transactions.sync.receive_remote_transaction"
 	payload_data = prepare_remote_payload(doc, target_company)
 	payload_json = json.dumps(payload_data, default=str)
@@ -233,29 +296,20 @@ def push_document_to_remote_site(doc, target_company, remote_site):
 	headers = {
 		"Content-Type": "application/json",
 		"Accept": "application/json",
-		"Authorization": f"token {remote_site['api_key']}:{remote_site['api_secret']}"
+		"Authorization": f"token {remote_site['api_key']}:{remote_site['api_secret']}",
+		"X-Intercompany-Signature": hmac.new(
+			hmac_secret.encode("utf-8"),
+			payload_bytes,
+			hashlib.sha256,
+		).hexdigest(),
 	}
 
-	# Generate HMAC signature if secret configured
-	if remote_site.get("hmac_secret"):
-		sig = hmac.new(
-			remote_site["hmac_secret"].encode("utf-8"),
-			payload_bytes,
-			hashlib.sha256
-		).hexdigest()
-		headers["X-Intercompany-Signature"] = sig
-
-	# Create SSL context
-	ssl_context = ssl.create_default_context()
-	if not remote_site.get("verify_ssl", 1):
-		ssl_context.check_hostname = False
-		ssl_context.verify_mode = ssl.CERT_NONE
-
+	ssl_context = _build_strict_ssl_context()
 	timeout = remote_site.get("timeout_seconds", 15)
 
 	try:
 		req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
-		with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as resp:
+		with _safe_urlopen(req, timeout=timeout, context=ssl_context) as resp:
 			resp_body = resp.read().decode("utf-8")
 			resp_json = json.loads(resp_body)
 			data = resp_json.get("message") if "message" in resp_json else resp_json
@@ -314,7 +368,8 @@ def push_cancellation_to_remote_site(doc, remote_site):
 	"""Send signed cancellation notification to a configured remote federated ERPNext site."""
 	if not remote_site or not doc:
 		return False
-	site_url = remote_site["site_url"]
+	site_url = _validate_remote_url_ssrf(remote_site["site_url"])
+	hmac_secret = _require_hmac_secret(remote_site)
 	endpoint = f"{site_url}/api/method/inter_company_transactions.sync.cancel_remote_transaction"
 	payload_bytes = json.dumps(
 		{
@@ -328,22 +383,17 @@ def push_cancellation_to_remote_site(doc, remote_site):
 		"Content-Type": "application/json",
 		"Accept": "application/json",
 		"Authorization": f"token {remote_site['api_key']}:{remote_site['api_secret']}",
-	}
-	if remote_site.get("hmac_secret"):
-		headers["X-Intercompany-Signature"] = hmac.new(
-			remote_site["hmac_secret"].encode("utf-8"),
+		"X-Intercompany-Signature": hmac.new(
+			hmac_secret.encode("utf-8"),
 			payload_bytes,
 			hashlib.sha256,
-		).hexdigest()
+		).hexdigest(),
+	}
 
-	ssl_context = ssl.create_default_context()
-	if not cint(remote_site.get("verify_ssl", 1)):
-		ssl_context.check_hostname = False
-		ssl_context.verify_mode = ssl.CERT_NONE
-
+	ssl_context = _build_strict_ssl_context()
 	timeout = cint(remote_site.get("timeout_seconds")) or 10
 	req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
-	with urllib.request.urlopen(req, timeout=timeout, context=ssl_context):
+	with _safe_urlopen(req, timeout=timeout, context=ssl_context):
 		return True
 
 
@@ -449,7 +499,8 @@ def _get_request_header_safe(header_name):
 
 
 def _verify_remote_hmac_signature(data, raw_text_for_hmac):
-	"""Strictly verify X-Intercompany-Signature when any active remote site defines an HMAC secret."""
+	"""Strictly require active remote site configuration, non-empty HMAC secret, and valid X-Intercompany-Signature."""
+	auth_exc = getattr(frappe, "AuthenticationError", getattr(frappe, "PermissionError", Exception))
 	settings = frappe.get_cached_doc("Inter Company Settings")
 	remote_sites = (settings.get("remote_sites") or []) if settings else []
 	active_sites = [
@@ -457,7 +508,10 @@ def _verify_remote_hmac_signature(data, raw_text_for_hmac):
 		if cint(s.get("is_active") if (isinstance(s, dict) and "is_active" in s) or hasattr(s, "is_active") else 1) != 0
 	]
 	if not active_sites:
-		return
+		frappe.throw(
+			_("No active Remote Site with an HMAC Secret is configured to accept inbound inter-company requests."),
+			exc=auth_exc,
+		)
 
 	source_company = ((data or {}).get("source_company") or "").strip()
 	source_site_url = ((data or {}).get("source_site_url") or "").strip().rstrip("/")
@@ -474,12 +528,17 @@ def _verify_remote_hmac_signature(data, raw_text_for_hmac):
 		if (source_company and site_co == source_company) or (source_site_url and site_url == source_site_url):
 			matched_secrets.append(secret)
 
-	secrets_to_check = matched_secrets or all_secrets
+	if source_company or source_site_url:
+		secrets_to_check = matched_secrets
+	else:
+		secrets_to_check = all_secrets
 	if not secrets_to_check:
-		return
+		frappe.throw(
+			_("HMAC Secret is mandatory on Remote Site configuration. Request rejected because no secret is configured."),
+			exc=auth_exc,
+		)
 
 	incoming_sig = (_get_request_header_safe("X-Intercompany-Signature") or "").strip()
-	auth_exc = getattr(frappe, "AuthenticationError", getattr(frappe, "PermissionError", Exception))
 	if not incoming_sig:
 		frappe.throw(_("Missing X-Intercompany-Signature HMAC header."), exc=auth_exc)
 
@@ -579,8 +638,9 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 	if not target_doctype:
 		frappe.throw(_("Unsupported source DocType for intercompany sync: {0}").format(source_doctype))
 
-	# Verify the authenticated API user has create permission on the target DocType
+	# Verify the authenticated API user has create permission on the target DocType and read access on the target Company
 	frappe.has_permission(target_doctype, "create", throw=True)
+	frappe.has_permission("Company", "read", doc=target_company, throw=True)
 
 	# Construct Mirrored Document
 	target_doc = frappe.new_doc(target_doctype)
@@ -597,6 +657,9 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 	if hasattr(target_doc, "delivery_date") and not getattr(target_doc, "delivery_date", None):
 		target_doc.delivery_date = data.get("schedule_date") or data.get("transaction_date") or nowdate()
 
+	from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_utils import (
+		get_currency_precision,
+	)
 	from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link import (
 		_precalculate_mirrored_doc_totals,
 		_preserve_intercompany_currency_after_defaults,
@@ -608,6 +671,7 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 	tx_date = data.get("posting_date") or data.get("transaction_date") or nowdate()
 	source_company_ccy = data.get("source_company_currency") or data.get("currency")
 	target_company_ccy = frappe.db.get_value("Company", target_company, "default_currency")
+	tgt_precision = get_currency_precision(target_company_ccy)
 
 	def _remote_fx(from_ccy, to_ccy):
 		if not from_ccy or not to_ccy or from_ccy == to_ccy:
@@ -619,7 +683,16 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 				return flt(src_conv, 9)
 			if from_ccy == source_company_ccy and to_ccy == src_doc_ccy:
 				return flt(1.0 / src_conv, 9)
-		return flt(lookup_intercompany_exchange_rate(from_ccy, to_ccy, tx_date) or 1.0, 9)
+		fx_rate = flt(lookup_intercompany_exchange_rate(from_ccy, to_ccy, tx_date) or 0.0, 9)
+		if fx_rate <= 0:
+			frappe.throw(
+				_(
+					"Currency Exchange rate between <b>{0}</b> and <b>{1}</b> for date <b>{2}</b> is missing. "
+					"Please add the exchange rate before syncing remote inter-company transactions."
+				).format(from_ccy, to_ccy, tx_date),
+				title=_("Exchange Rate Required"),
+			)
+		return fx_rate
 
 	# Resolve Party (Customer or Supplier) only for voucher types that require one
 	party_name = None
@@ -701,8 +774,8 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 				"s_warehouse": None,
 				"t_warehouse": target_warehouse,
 				"basic_rate": basic_rate,
-				"basic_amount": flt(basic_rate * qty, 2),
-				"amount": flt(basic_rate * qty, 2),
+				"basic_amount": flt(basic_rate * qty, tgt_precision),
+				"amount": flt(basic_rate * qty, tgt_precision),
 			}
 			if basic_rate <= 0:
 				se_row["allow_zero_valuation_rate"] = 1
@@ -741,13 +814,16 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 			total_amt = flt(data.get("total_taxes_and_charges") or 0.0)
 			if total_amt <= 0:
 				total_amt = sum(flt(t.get("base_amount") or t.get("amount") or 0.0) for t in (data.get("taxes") or []))
-			converted_amt = flt(total_amt * je_fx, 2)
+			converted_amt = flt(total_amt * je_fx, tgt_precision)
 			if converted_amt > 0:
-				expense_acct = (
-					frappe.db.get_value("Company", target_company, "default_expense_account")
-					or frappe.db.get_value("Account", {"company": target_company, "root_type": "Expense", "is_group": 0}, "name")
-					or clearing_account
-				)
+				expense_acct = frappe.db.get_value("Company", target_company, "default_expense_account")
+				if not expense_acct:
+					frappe.throw(
+						_("Default Expense Account is required on company '{0}' to post remote Landed Cost Voucher recharge.").format(
+							target_company
+						),
+						title=_("Expense Account Required"),
+					)
 				payable_acct = frappe.db.get_value("Company", target_company, "default_payable_account")
 				target_doc.append("accounts", {
 					"account": expense_acct,
@@ -772,7 +848,7 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 					})
 				else:
 					target_doc.append("accounts", {
-						"account": clearing_account or expense_acct,
+						"account": clearing_account,
 						"account_currency": target_company_ccy,
 						"exchange_rate": 1.0,
 						"debit_in_account_currency": 0,
@@ -787,11 +863,11 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 				src_base_dr = flt(acc_row.get("credit") or (flt(acc_row.get("credit_in_account_currency")) * row_fx))
 				src_base_cr = flt(acc_row.get("debit") or (flt(acc_row.get("debit_in_account_currency")) * row_fx))
 				if target_company_ccy and acc_row.get("account_currency") == target_company_ccy:
-					dr = flt(acc_row.get("credit_in_account_currency"), 2)
-					cr = flt(acc_row.get("debit_in_account_currency"), 2)
+					dr = flt(acc_row.get("credit_in_account_currency"), tgt_precision)
+					cr = flt(acc_row.get("debit_in_account_currency"), tgt_precision)
 				else:
-					dr = flt(src_base_dr * je_fx, 2)
-					cr = flt(src_base_cr * je_fx, 2)
+					dr = flt(src_base_dr * je_fx, tgt_precision)
+					cr = flt(src_base_cr * je_fx, tgt_precision)
 				target_doc.append("accounts", {
 					"account": clearing_account,
 					"account_currency": target_company_ccy,
@@ -816,7 +892,7 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 			ref_amt = flt(data.get("paid_amount") or data.get("received_amount") or 0.0)
 			ref_ccy = data.get("paid_from_account_currency") or source_company_ccy
 		conv_factor = 1.0 if (not ref_ccy or not target_company_ccy or ref_ccy == target_company_ccy) else (_remote_fx(ref_ccy, target_company_ccy) if ref_ccy != source_company_ccy else pe_fx)
-		settled_tgt_amt = flt(ref_amt * conv_factor, 2)
+		settled_tgt_amt = flt(ref_amt * conv_factor, tgt_precision)
 		target_doc.paid_amount = settled_tgt_amt
 		target_doc.received_amount = settled_tgt_amt
 		if not flt(getattr(target_doc, "source_exchange_rate", 0)):
@@ -968,9 +1044,12 @@ def resolve_counterparty_for_remote_source(source_company, target_doctype, targe
 
 
 def resolve_item_code_for_remote(source_item_code, target_company):
-	"""Maps source item code to local equivalent via Intercompany Item Mapping or fallback."""
+	"""Maps source item code to local equivalent via exact match or Intercompany Item Mapping; throws if missing."""
 	if not source_item_code:
-		return frappe.db.get_value("Item", {"is_stock_item": 1}, "name") or "Service"
+		frappe.throw(
+			_("Source item code is missing in remote inter-company payload for company '{0}'.").format(target_company or ""),
+			title=_("Item Mapping Required"),
+		)
 
 	# 1. Direct Item Code Match
 	if frappe.db.exists("Item", source_item_code):
@@ -986,13 +1065,17 @@ def resolve_item_code_for_remote(source_item_code, target_company):
 		if mapped and frappe.db.exists("Item", mapped):
 			return mapped
 
-	# 3. Fallback to first active Item
-	fallback = frappe.db.get_value("Item", {"disabled": 0}, "name")
-	return fallback or source_item_code
+	frappe.throw(
+		_(
+			"Item '{0}' does not exist in company '{1}' and has no Intercompany Item Mapping. "
+			"Please create the item or add a mapping before syncing."
+		).format(source_item_code, target_company or ""),
+		title=_("Item Mapping Required"),
+	)
 
 
 def get_or_create_intercompany_clearing_account(company):
-	"""Returns intercompany clearing account for the company."""
+	"""Returns a dedicated intercompany clearing account for the company; throws if none exists."""
 	acct = frappe.db.get_value(
 		"Account",
 		{"company": company, "account_name": ["like", "%Inter%Company%"], "is_group": 0},
@@ -1001,18 +1084,20 @@ def get_or_create_intercompany_clearing_account(company):
 	if acct:
 		return acct
 
-	# Fall back to debtors/creditors or bank
-	default_bank = frappe.db.get_value("Company", company, "default_bank_account")
-	if default_bank:
-		return default_bank
-
-	return frappe.db.get_value("Account", {"company": company, "is_group": 0}, "name")
+	frappe.throw(
+		_(
+			"No Inter Company clearing account found for company '{0}'. "
+			"Please create a dedicated Inter Company clearing account instead of falling back to an arbitrary bank or ledger account."
+		).format(company),
+		title=_("Clearing Account Required"),
+	)
 
 
 @frappe.whitelist(allow_guest=False)
 def cancel_remote_transaction(payload: dict | str | bytes | None = None):
 	"""
 	Inbound cancellation endpoint. Cancels mirrored document on remote instance.
+	Requires source_doctype, source_name, and source_company so documents from different companies never collide.
 	"""
 	raw_data = payload
 	if not raw_data:
@@ -1030,15 +1115,20 @@ def cancel_remote_transaction(payload: dict | str | bytes | None = None):
 
 	_verify_remote_hmac_signature(data, raw_text_for_hmac)
 
-	source_doctype = data.get("source_doctype")
-	source_name = data.get("source_name")
+	source_doctype = (data.get("source_doctype") or "").strip()
+	source_name = (data.get("source_name") or "").strip()
+	source_company = (data.get("source_company") or "").strip()
 
-	if not (source_doctype and source_name):
-		frappe.throw(_("Source DocType and Name are required for cancellation."))
+	if not (source_doctype and source_name and source_company):
+		frappe.throw(_("Source DocType, Source Name, and Source Company are required for cancellation."))
 
 	ref = frappe.db.get_value(
 		"Inter Company Document Reference",
-		{"source_doctype": source_doctype, "source_name": source_name},
+		{
+			"source_doctype": source_doctype,
+			"source_name": source_name,
+			"source_company": source_company,
+		},
 		["target_doctype", "target_name"],
 		as_dict=True
 	)
@@ -1224,20 +1314,16 @@ def diagnose_remote_site_connectivity(
 		_generate_firewall_remedy(diag, hostname, port)
 		return diag
 
-	# Build TLS context respecting verify_ssl
-	ssl_ctx = ssl.create_default_context()
-	if not cint(verify_ssl):
-		ssl_ctx.check_hostname = False
-		ssl_ctx.verify_mode = ssl.CERT_NONE
+	# Always enforce strict TLS certificate verification (never bypass with CERT_NONE)
+	ssl_ctx = _build_strict_ssl_context()
 
 	# Step 4: SSL/TLS Handshake (if HTTPS)
 	if scheme == "https":
 		try:
-			verify_context = ssl.create_default_context()
 			with socket.socket(primary_family, primary_socktype, primary_proto) as s:
 				s.settimeout(timeout)
 				s.connect(primary_sockaddr)
-				with verify_context.wrap_socket(s, server_hostname=hostname) as ssock:
+				with ssl_ctx.wrap_socket(s, server_hostname=hostname) as ssock:
 					cert = ssock.getpeercert()
 					diag["steps"].append({
 						"step": "SSL / TLS Handshake",
@@ -1245,12 +1331,11 @@ def diagnose_remote_site_connectivity(
 						"details": f"TLS verification valid. Certificate Subject: {dict(x[0] for x in cert.get('subject', []))}"
 					})
 		except ssl.SSLError as e:
-			if cint(verify_ssl):
-				diag["overall_status"] = "Warning"
+			diag["overall_status"] = "Warning"
 			diag["steps"].append({
 				"step": "SSL / TLS Handshake",
-				"status": "Warning",
-				"details": f"SSL Warning: {e!s}. If using self-signed certificate, uncheck 'Verify SSL' in Remote Site configuration."
+				"status": "Failed",
+				"details": f"SSL verification failed: {e!s}. Strict TLS certificate verification is enforced; install a valid trusted certificate."
 			})
 		except Exception as e:
 			diag["steps"].append({
@@ -1272,7 +1357,7 @@ def diagnose_remote_site_connectivity(
 			)
 
 			t_auth_start = time.time()
-			with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+			with _safe_urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
 				auth_latency = round((time.time() - t_auth_start) * 1000, 2)
 				res_data = json.loads(resp.read().decode('utf-8'))
 				auth_user = res_data.get("message")
@@ -1307,7 +1392,7 @@ def diagnose_remote_site_connectivity(
 		handshake_url = f"{site_url}/api/method/inter_company_transactions.sync.get_app_version_and_capabilities"
 		req = urllib.request.Request(handshake_url, headers={"Accept": "application/json"})
 
-		with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+		with _safe_urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
 			h_data = json.loads(resp.read().decode('utf-8'))
 			app_info = h_data.get("message") if "message" in h_data else h_data
 			diag["steps"].append({

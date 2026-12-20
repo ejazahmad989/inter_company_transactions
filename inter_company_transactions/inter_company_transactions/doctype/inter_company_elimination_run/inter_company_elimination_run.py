@@ -6,6 +6,10 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import flt, nowdate
 
+from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_utils import (
+	get_currency_precision,
+)
+
 
 def _get_intercompany_invoice_names():
 	"""Return sets of intercompany Sales Invoice and Purchase Invoice names from document references."""
@@ -127,7 +131,8 @@ def _compute_eliminations(doc):
 		)
 		total_ap += _convert_to_consolidation_currency(pinv.outstanding_amount, pinv_ccy, consol_ccy, fx_date)
 
-	matched_ar_ap = round(min(total_ar, total_ap) if (total_ar > 0 and total_ap > 0) else 0.0, 2)
+	consol_prec = get_currency_precision(consol_ccy)
+	matched_ar_ap = round(min(total_ar, total_ap) if (total_ar > 0 and total_ap > 0) else 0.0, consol_prec)
 
 	scope = (doc.elimination_type or "All (Full Consolidation)").strip()
 	if scope == "Intercompany AR / AP Elimination":
@@ -137,8 +142,8 @@ def _compute_eliminations(doc):
 		doc.total_payables_eliminated = matched_ar_ap
 		doc.unrealized_inventory_profit = 0.0
 	elif scope == "Intercompany Revenue / COGS Elimination":
-		doc.total_revenue_eliminated = round(total_sales, 2)
-		doc.total_cogs_eliminated = round(total_sales, 2)
+		doc.total_revenue_eliminated = round(total_sales, consol_prec)
+		doc.total_cogs_eliminated = round(total_sales, consol_prec)
 		doc.total_receivables_eliminated = 0.0
 		doc.total_payables_eliminated = 0.0
 		doc.unrealized_inventory_profit = 0.0
@@ -148,21 +153,21 @@ def _compute_eliminations(doc):
 		doc.total_receivables_eliminated = 0.0
 		doc.total_payables_eliminated = 0.0
 		# Preserve any user-calculated or zero unrealized profit instead of fabricating a percentage
-		doc.unrealized_inventory_profit = round(flt(getattr(doc, "unrealized_inventory_profit", 0.0)), 2)
+		doc.unrealized_inventory_profit = round(flt(getattr(doc, "unrealized_inventory_profit", 0.0)), consol_prec)
 	else:
-		doc.total_revenue_eliminated = round(total_sales, 2)
-		doc.total_cogs_eliminated = round(total_sales, 2)
+		doc.total_revenue_eliminated = round(total_sales, consol_prec)
+		doc.total_cogs_eliminated = round(total_sales, consol_prec)
 		doc.total_receivables_eliminated = matched_ar_ap
 		doc.total_payables_eliminated = matched_ar_ap
-		doc.unrealized_inventory_profit = round(flt(getattr(doc, "unrealized_inventory_profit", 0.0)), 2)
+		doc.unrealized_inventory_profit = round(flt(getattr(doc, "unrealized_inventory_profit", 0.0)), consol_prec)
 
 	doc.status = "Calculated"
 
 
 def _resolve_non_cash_elimination_accounts(company):
 	"""
-	Resolve non-party, non-Bank/non-Cash Asset and Liability accounts for AR/AP consolidation elimination.
-	Never uses default_bank_account or default_cash_account.
+	Resolve dedicated non-party, non-Bank/non-Cash Asset and Liability Elimination accounts for AR/AP consolidation elimination.
+	Never falls back to arbitrary balance-sheet, Fixed Asset, Bank, or Cash accounts.
 	"""
 	asset_acct = frappe.db.get_value(
 		"Account",
@@ -172,15 +177,6 @@ def _resolve_non_cash_elimination_accounts(company):
 			"is_group": 0,
 			"account_type": ["not in", ["Bank", "Cash", "Receivable", "Payable"]],
 			"account_name": ["like", "%Elimination%"],
-		},
-		"name",
-	) or frappe.db.get_value(
-		"Account",
-		{
-			"company": company,
-			"root_type": "Asset",
-			"is_group": 0,
-			"account_type": ["not in", ["Bank", "Cash", "Receivable", "Payable"]],
 		},
 		"name",
 	)
@@ -195,24 +191,54 @@ def _resolve_non_cash_elimination_accounts(company):
 			"account_name": ["like", "%Elimination%"],
 		},
 		"name",
-	) or frappe.db.get_value(
-		"Account",
-		{
-			"company": company,
-			"root_type": "Liability",
-			"is_group": 0,
-			"account_type": ["not in", ["Bank", "Cash", "Receivable", "Payable"]],
-		},
-		"name",
 	)
 
 	return asset_acct, liability_acct
+
+
+def _validate_no_duplicate_elimination_run(doc):
+	"""Block submitting/saving duplicate or overlapping elimination runs for the same company and period."""
+	if not (doc.consolidation_company and doc.from_date and doc.to_date):
+		return
+	if not (hasattr(frappe, "db") and frappe.db and frappe.db.table_exists("Inter Company Elimination Run")):
+		return
+
+	scope = (doc.elimination_type or "All (Full Consolidation)").strip()
+	filters = {
+		"consolidation_company": doc.consolidation_company,
+		"docstatus": 1,
+		"from_date": ["<=", doc.to_date],
+		"to_date": [">=", doc.from_date],
+	}
+	if getattr(doc, "name", None):
+		filters["name"] = ["!=", doc.name]
+
+	existing_runs = frappe.get_all(
+		"Inter Company Elimination Run",
+		filters=filters,
+		fields=["name", "from_date", "to_date", "elimination_type"],
+	)
+	for run in (existing_runs or []):
+		other_scope = (run.get("elimination_type") or "All (Full Consolidation)").strip()
+		if (
+			scope == "All (Full Consolidation)"
+			or other_scope == "All (Full Consolidation)"
+			or other_scope == scope
+		):
+			frappe.throw(
+				_(
+					"Duplicate or overlapping Elimination Run detected: <b>{0}</b> ({1} to {2}, {3}) already covers this period for company <b>{4}</b>. "
+					"Cancel the existing run first or choose a non-overlapping date range."
+				).format(run.get("name"), run.get("from_date"), run.get("to_date"), other_scope, doc.consolidation_company),
+				title=_("Duplicate Elimination Run"),
+			)
 
 
 class InterCompanyEliminationRun(Document):
 	def validate(self):
 		if self.from_date and self.to_date and self.from_date > self.to_date:
 			frappe.throw(_("From Date cannot be later than To Date."))
+		_validate_no_duplicate_elimination_run(self)
 
 	@frappe.whitelist()
 	def calculate_eliminations(self):
@@ -229,8 +255,10 @@ class InterCompanyEliminationRun(Document):
 	def on_submit(self):
 		"""
 		Generates the consolidation Elimination Journal Entry in the parent consolidation company
-		using non-Bank/non-Cash elimination control accounts and persists totals cleanly via db_set.
+		using explicit company defaults and dedicated non-Bank/non-Cash elimination accounts,
+		attaching cost_center on P&L rows and rolling back atomically on failure.
 		"""
+		_validate_no_duplicate_elimination_run(self)
 		_compute_eliminations(self)
 		company = self.consolidation_company
 		date = self.posting_date or nowdate()
@@ -254,18 +282,10 @@ class InterCompanyEliminationRun(Document):
 		je.posting_date = date
 		je.user_remark = f"Consolidation Elimination Entry for {self.title} ({self.from_date} to {self.to_date})"
 
-		rev_acct = (
-			frappe.db.get_value("Company", company, "default_income_account")
-			or frappe.db.get_value("Account", {"company": company, "root_type": "Income", "is_group": 0}, "name")
-		)
-		cogs_acct = (
-			frappe.db.get_value("Company", company, "default_expense_account")
-			or frappe.db.get_value("Account", {"company": company, "root_type": "Expense", "is_group": 0}, "name")
-		)
-		inv_acct = (
-			frappe.db.get_value("Company", company, "default_inventory_account")
-			or frappe.db.get_value("Account", {"company": company, "account_type": "Stock", "is_group": 0}, "name")
-		)
+		rev_acct = frappe.db.get_value("Company", company, "default_income_account")
+		cogs_acct = frappe.db.get_value("Company", company, "default_expense_account")
+		inv_acct = frappe.db.get_value("Company", company, "default_inventory_account")
+		cost_center = frappe.db.get_value("Company", company, "cost_center")
 
 		elim_asset_acct, elim_liability_acct = _resolve_non_cash_elimination_accounts(company)
 
@@ -275,22 +295,30 @@ class InterCompanyEliminationRun(Document):
 				frappe.throw(
 					_("Default Income and Expense/COGS accounts are required on company {0} to eliminate Revenue/COGS.").format(company)
 				)
-			je.append("accounts", {
+			rev_row = {
 				"account": rev_acct,
 				"debit_in_account_currency": flt(self.total_revenue_eliminated),
 				"credit_in_account_currency": 0,
-			})
-			je.append("accounts", {
+			}
+			cogs_row = {
 				"account": cogs_acct,
 				"debit_in_account_currency": 0,
 				"credit_in_account_currency": flt(self.total_revenue_eliminated),
-			})
+			}
+			if cost_center:
+				rev_row["cost_center"] = cost_center
+				cogs_row["cost_center"] = cost_center
+			je.append("accounts", rev_row)
+			je.append("accounts", cogs_row)
 
-		# 2. Eliminate AR vs AP (via non-Bank/non-Cash Asset and Liability elimination accounts)
+		# 2. Eliminate AR vs AP (via dedicated non-Bank/non-Cash Asset and Liability Elimination accounts)
 		if flt(self.total_receivables_eliminated) > 0:
 			if not (elim_liability_acct and elim_asset_acct):
 				frappe.throw(
-					_("Non-cash Asset and Liability elimination accounts are required on company {0} to eliminate AR/AP balances.").format(company)
+					_(
+						"Dedicated Asset and Liability Elimination accounts (named with 'Elimination') "
+						"are required on company {0} to eliminate AR/AP balances."
+					).format(company)
 				)
 			je.append("accounts", {
 				"account": elim_liability_acct,
@@ -309,11 +337,14 @@ class InterCompanyEliminationRun(Document):
 				frappe.throw(
 					_("Default COGS/Expense and Stock Inventory accounts are required on company {0} to eliminate unrealized inventory margin.").format(company)
 				)
-			je.append("accounts", {
+			margin_cogs_row = {
 				"account": cogs_acct,
 				"debit_in_account_currency": flt(self.unrealized_inventory_profit),
 				"credit_in_account_currency": 0,
-			})
+			}
+			if cost_center:
+				margin_cogs_row["cost_center"] = cost_center
+			je.append("accounts", margin_cogs_row)
 			je.append("accounts", {
 				"account": inv_acct,
 				"debit_in_account_currency": 0,
@@ -324,17 +355,7 @@ class InterCompanyEliminationRun(Document):
 			je.flags.ignore_permissions = True
 			je.flags.ignore_mandatory = True
 			je.insert(ignore_permissions=True)
-			try:
-				if hasattr(frappe.db, "savepoint"):
-					frappe.db.savepoint("ict_elim_submit")
-				je.submit()
-			except Exception as e:
-				if hasattr(frappe.db, "rollback"):
-					try:
-						frappe.db.rollback(save_point="ict_elim_submit")
-					except Exception:
-						pass
-				frappe.log_error(f"Elimination JE {je.name} kept as draft: {e!s}", "Inter Company Elimination")
+			je.submit()
 			self.elimination_journal_entry = je.name
 			self.db_set("elimination_journal_entry", je.name, update_modified=False)
 
@@ -344,11 +365,8 @@ class InterCompanyEliminationRun(Document):
 
 	def on_cancel(self):
 		if self.elimination_journal_entry and frappe.db.exists("Journal Entry", self.elimination_journal_entry):
-			try:
-				je = frappe.get_doc("Journal Entry", self.elimination_journal_entry)
-				if je.docstatus == 1:
-					je.cancel()
-			except Exception as e:
-				frappe.log_error(f"Error cancelling elimination journal entry: {e}")
+			je = frappe.get_doc("Journal Entry", self.elimination_journal_entry)
+			if je.docstatus == 1:
+				je.cancel()
 		self.status = "Cancelled"
 		self.db_set("status", "Cancelled", update_modified=False)

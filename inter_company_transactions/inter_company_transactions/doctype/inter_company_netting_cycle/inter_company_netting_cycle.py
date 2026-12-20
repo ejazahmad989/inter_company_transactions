@@ -6,6 +6,15 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import flt, nowdate
 
+from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_utils import (
+	get_currency_precision,
+)
+
+
+def _ccy_tol(precision):
+	"""Return smallest meaningful monetary threshold for a given decimal precision."""
+	return 10.0 ** (-max(0, precision))
+
 
 def _get_cycle_currency(doc):
 	"""Resolve a single common reporting/settlement currency for the netting cycle."""
@@ -100,7 +109,7 @@ def _convert_cycle_amount(amount, from_currency, to_currency, tx_date):
 	)
 
 	rate = get_intercompany_exchange_rate(from_currency, to_currency, tx_date, raise_if_missing=True)
-	return round(amt * flt(rate), 2)
+	return round(amt * flt(rate), get_currency_precision(to_currency))
 
 
 def _compute_netting(doc):
@@ -118,6 +127,8 @@ def _compute_netting(doc):
 		}
 
 	cycle_currency = _get_cycle_currency(doc)
+	cycle_prec = get_currency_precision(cycle_currency)
+	cycle_tol = _ccy_tol(cycle_prec)
 	settlement_date = getattr(doc, "settlement_date", None) or nowdate()
 
 	has_invoices = bool(doc.invoices)
@@ -137,7 +148,7 @@ def _compute_netting(doc):
 				inv_currency = frappe.get_cached_value("Company", inv.company, "default_currency")
 			if inv_currency and cycle_currency and inv_currency != cycle_currency:
 				rate = get_intercompany_exchange_rate(inv_currency, cycle_currency, settlement_date, raise_if_missing=True)
-				amt = round(raw_amt * flt(rate), 2)
+				amt = round(raw_amt * flt(rate), cycle_prec)
 			else:
 				amt = raw_amt
 
@@ -170,30 +181,30 @@ def _compute_netting(doc):
 
 	for row in doc.participating_companies:
 		stats = company_stats.get(row.company, {})
-		row.gross_payables = round(stats.get("gross_payables", 0.0), 2)
-		row.gross_receivables = round(stats.get("gross_receivables", 0.0), 2)
-		row.net_balance = round(row.gross_receivables - row.gross_payables, 2)
+		row.gross_payables = round(stats.get("gross_payables", 0.0), cycle_prec)
+		row.gross_receivables = round(stats.get("gross_receivables", 0.0), cycle_prec)
+		row.net_balance = round(row.gross_receivables - row.gross_payables, cycle_prec)
 		total_payables += row.gross_payables
 		total_receivables += row.gross_receivables
 
-		if row.net_balance > 0.01:
+		if row.net_balance > cycle_tol:
 			row.settlement_position = "Net Creditor"
-		elif row.net_balance < -0.01:
+		elif row.net_balance < -cycle_tol:
 			row.settlement_position = "Net Debtor"
 		else:
 			row.settlement_position = "Balanced"
 
-	doc.total_gross_payables = round(total_payables, 2)
-	doc.total_gross_receivables = round(total_receivables, 2)
+	doc.total_gross_payables = round(total_payables, cycle_prec)
+	doc.total_gross_receivables = round(total_receivables, cycle_prec)
 
 	# Multilateral Settlement Solver (Greedy Knapsack Matching)
 	debtors = []  # owes money: net_balance < 0
 	creditors = []  # owed money: net_balance > 0
 
 	for row in doc.participating_companies:
-		if row.net_balance < -0.01:
+		if row.net_balance < -cycle_tol:
 			debtors.append({"company": row.company, "amount": abs(row.net_balance)})
-		elif row.net_balance > 0.01:
+		elif row.net_balance > cycle_tol:
 			creditors.append({"company": row.company, "amount": row.net_balance})
 
 	doc.net_settlements = []
@@ -206,7 +217,7 @@ def _compute_netting(doc):
 		creditor = creditors[c_idx]
 
 		settle_amt = min(debtor["amount"], creditor["amount"])
-		if settle_amt > 0.01:
+		if settle_amt > cycle_tol:
 			settle_currency = cycle_currency or (
 				frappe.get_cached_value("Company", debtor["company"], "default_currency")
 				if hasattr(frappe, "db") and frappe.db
@@ -215,7 +226,7 @@ def _compute_netting(doc):
 			doc.append("net_settlements", {
 				"paying_company": debtor["company"],
 				"receiving_company": creditor["company"],
-				"amount": round(settle_amt, 2),
+				"amount": round(settle_amt, cycle_prec),
 				"currency": settle_currency,
 				"status": "Pending",
 			})
@@ -223,12 +234,12 @@ def _compute_netting(doc):
 			debtor["amount"] -= settle_amt
 			creditor["amount"] -= settle_amt
 
-		if debtor["amount"] <= 0.01:
+		if debtor["amount"] <= cycle_tol:
 			d_idx += 1
-		if creditor["amount"] <= 0.01:
+		if creditor["amount"] <= cycle_tol:
 			c_idx += 1
 
-	doc.total_net_settled = round(total_net, 2)
+	doc.total_net_settled = round(total_net, cycle_prec)
 	doc.status = "Calculated"
 
 
@@ -376,12 +387,14 @@ def _append_allocated_party_rows(je, account, side, total_amount, company_curren
 		_build_je_row,
 	)
 
-	remaining = flt(total_amount, 2)
+	prec = get_currency_precision(company_currency)
+	tol = _ccy_tol(prec)
+	remaining = flt(total_amount, prec)
 	for ref in (invoice_refs or []):
-		if remaining <= 0.01:
+		if remaining <= tol:
 			break
-		alloc = min(remaining, flt(ref["amount"], 2))
-		if alloc <= 0.01:
+		alloc = min(remaining, flt(ref["amount"], prec))
+		if alloc <= tol:
 			continue
 		row = _build_je_row(
 			account,
@@ -395,9 +408,9 @@ def _append_allocated_party_rows(je, account, side, total_amount, company_curren
 		row["reference_type"] = ref["doctype"]
 		row["reference_name"] = ref["name"]
 		je.append("accounts", row)
-		remaining = flt(remaining - alloc, 2)
+		remaining = flt(remaining - alloc, prec)
 
-	if remaining > 0.01:
+	if remaining > tol:
 		je.append(
 			"accounts",
 			_build_je_row(
@@ -690,19 +703,8 @@ class InterCompanyNettingCycle(Document):
 				je.flags.ignore_mandatory = True
 				je.flags.ict_system_sync = True
 				je.insert(ignore_permissions=True)
-				try:
-					if hasattr(frappe.db, "savepoint"):
-						frappe.db.savepoint("ict_netting_submit")
-					je.submit()
-					settlement.status = "Settled"
-				except Exception as e:
-					if hasattr(frappe.db, "rollback"):
-						try:
-							frappe.db.rollback(save_point="ict_netting_submit")
-						except Exception:
-							pass
-					frappe.log_error(f"Netting settlement JE {je.name} kept as draft: {e!s}", "Inter Company Netting")
-					settlement.status = "Pending"
+				je.submit()
+				settlement.status = "Settled"
 				settlement.settlement_entry = je.name
 
 				# Create mirrored receiver-side AR settlement JE so both ledgers tally
@@ -753,36 +755,21 @@ class InterCompanyNettingCycle(Document):
 					recv_je.flags.ignore_mandatory = True
 					recv_je.flags.ict_system_sync = True
 					recv_je.insert(ignore_permissions=True)
-					try:
-						if hasattr(frappe.db, "savepoint"):
-							frappe.db.savepoint("ict_netting_recv_submit")
-						recv_je.submit()
-					except Exception as e:
-						if hasattr(frappe.db, "rollback"):
-							try:
-								frappe.db.rollback(save_point="ict_netting_recv_submit")
-							except Exception:
-								pass
-						frappe.log_error(f"Receiver netting JE {recv_je.name} kept as draft: {e!s}", "Inter Company Netting")
-						settlement.status = "Pending"
+					recv_je.submit()
 					settlement.receiver_settlement_entry = recv_je.name
 					if frappe.db.table_exists("Inter Company Document Reference"):
-						try:
-							ref_doc = frappe.get_doc({
-								"doctype": "Inter Company Document Reference",
-								"source_doctype": "Journal Entry",
-								"source_name": je.name,
-								"source_company": payer,
-								"target_doctype": "Journal Entry",
-								"target_name": recv_je.name,
-								"target_company": receiver,
-							})
-							ref_doc.flags.ignore_permissions = True
-							ref_doc.flags.ignore_links = True
-							ref_doc.flags.ignore_mandatory = True
-							ref_doc.insert(ignore_permissions=True)
-						except Exception:
-							pass
+						ref_doc = frappe.get_doc({
+							"doctype": "Inter Company Document Reference",
+							"source_doctype": "Journal Entry",
+							"source_name": je.name,
+							"source_company": payer,
+							"target_doctype": "Journal Entry",
+							"target_name": recv_je.name,
+							"target_company": receiver,
+						})
+						ref_doc.flags.ignore_permissions = True
+						ref_doc.flags.ignore_mandatory = True
+						ref_doc.insert(ignore_permissions=True)
 
 				if hasattr(settlement, "db_set"):
 					update_vals = {
@@ -798,7 +785,7 @@ class InterCompanyNettingCycle(Document):
 		frappe.msgprint(_("Multilateral Netting Cycle {0} submitted. Two-sided settlement entries generated.").format(self.name), indicator="green")
 
 	def on_cancel(self):
-		"""Cancel associated payer and receiver settlement Journal Entries."""
+		"""Cancel associated payer and receiver settlement Journal Entries atomically."""
 		for settlement in (self.net_settlements or []):
 			je_names = []
 			if getattr(settlement, "settlement_entry", None):
@@ -807,13 +794,10 @@ class InterCompanyNettingCycle(Document):
 				je_names.append(settlement.receiver_settlement_entry)
 			for je_name in je_names:
 				if frappe.db.exists("Journal Entry", je_name):
-					try:
-						doc = frappe.get_doc("Journal Entry", je_name)
-						if doc.docstatus == 1:
-							doc.flags.ignore_permissions = True
-							doc.flags.ict_system_sync = True
-							doc.cancel()
-					except Exception as e:
-						frappe.log_error(f"Error cancelling netting settlement entry {je_name}: {e}")
+					doc = frappe.get_doc("Journal Entry", je_name)
+					if doc.docstatus == 1:
+						doc.flags.ignore_permissions = True
+						doc.flags.ict_system_sync = True
+						doc.cancel()
 		self.status = "Cancelled"
 		self.db_set("status", "Cancelled", update_modified=False)

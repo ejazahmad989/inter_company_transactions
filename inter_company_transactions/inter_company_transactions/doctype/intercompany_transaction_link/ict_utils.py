@@ -39,6 +39,41 @@ def _safe_flt(val, precision=None):
 	return res
 
 
+def get_currency_precision(currency=None):
+	"""
+	Return decimal precision for `currency` (e.g., 3 for KWD/OMR/BHD, 0 for JPY, 2 for USD/PKR).
+	Uses frappe.utils.get_currency_precision / Currency.fraction_units safely, defaulting to 2.
+	"""
+	if currency and hasattr(frappe, "db") and frappe.db:
+		try:
+			from frappe.utils import cint as _cint
+
+			if frappe.db.exists("DocType", "Currency"):
+				fraction_units = frappe.db.get_value("Currency", currency, "fraction_units")
+				if fraction_units is not None:
+					fu = _cint(fraction_units)
+					if fu == 1:
+						return 0
+					if fu == 10:
+						return 1
+					if fu == 100:
+						return 2
+					if fu == 1000:
+						return 3
+					if fu == 10000:
+						return 4
+		except Exception:
+			pass
+	try:
+		if hasattr(frappe, "utils") and hasattr(frappe.utils, "get_currency_precision"):
+			p = cint(frappe.utils.get_currency_precision())
+			if 0 <= p <= 6:
+				return p
+	except Exception:
+		pass
+	return 2
+
+
 def _get_intercompany_settings():
 	"""Safely load Inter Company Settings as a dict-like object with sensible defaults."""
 	defaults = {

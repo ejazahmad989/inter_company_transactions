@@ -14,6 +14,7 @@ from .ict_pricing import resolve_intercompany_target_item
 from .ict_utils import (
 	_facade_fn,
 	_safe_flt,
+	get_currency_precision,
 	get_default_cost_center,
 	get_intercompany_warehouse,
 	get_or_create_intercompany_clearing_account,
@@ -111,8 +112,7 @@ def create_stock_entry(source_stock_entry, mapping, linked_company, direction, s
 
 	se.flags.ignore_permissions = True
 	se.flags.ignore_mandatory = True
-	se.flags.ignore_validate = True
-	se.flags.ignore_links = True
+	se.flags.ict_system_sync = True
 
 	try:
 		se.set_missing_values(for_validate=True)
@@ -147,15 +147,26 @@ def _build_je_row(
 		else None
 	) or target_company_currency
 
-	base_amt = _safe_flt(target_base_amount, 2)
+	base_prec = get_currency_precision(target_company_currency)
+	acc_prec = get_currency_precision(acc_currency)
+	base_amt = _safe_flt(target_base_amount, base_prec)
 	raw_fx = 1.0
 	if acc_currency and target_company_currency and acc_currency != target_company_currency:
 		hint = (fx_hint_map or {}).get((acc_currency, target_company_currency))
-		raw_fx = flt(hint) if hint else flt(get_intercompany_exchange_rate(acc_currency, target_company_currency, tx_date))
+		raw_fx = (
+			flt(hint)
+			if hint
+			else flt(get_intercompany_exchange_rate(acc_currency, target_company_currency, tx_date, raise_if_missing=True))
+		)
 		if raw_fx <= 0:
-			raw_fx = 1.0
-		amt_in_acc_ccy = _safe_flt(base_amt / raw_fx, 2)
-		if amt_in_acc_ccy > 0 and abs(_safe_flt(amt_in_acc_ccy * raw_fx, 2) - base_amt) > 0.001:
+			frappe.throw(
+				_("Currency Exchange rate between <b>{0}</b> and <b>{1}</b> for date <b>{2}</b> is missing.").format(
+					acc_currency, target_company_currency, tx_date or nowdate()
+				),
+				title=_("Exchange Rate Required"),
+			)
+		amt_in_acc_ccy = _safe_flt(base_amt / raw_fx, acc_prec)
+		if amt_in_acc_ccy > 0 and abs(_safe_flt(amt_in_acc_ccy * raw_fx, base_prec) - base_amt) > (10.0 ** (-base_prec - 1)):
 			raw_fx = base_amt / amt_in_acc_ccy
 	else:
 		amt_in_acc_ccy = base_amt
@@ -219,13 +230,14 @@ def create_journal_entry_from_lcv(source_lcv, mapping, linked_company, direction
 
 	source_ccy = frappe.db.get_value("Company", source_lcv.company, "default_currency")
 	target_ccy = frappe.db.get_value("Company", je.company, "default_currency")
-	fx_rate = get_intercompany_exchange_rate(source_ccy, target_ccy, je.posting_date)
+	tgt_prec = get_currency_precision(target_ccy)
+	fx_rate = get_intercompany_exchange_rate(source_ccy, target_ccy, je.posting_date, raise_if_missing=True)
 	if source_ccy and target_ccy and source_ccy != target_ccy:
 		je.multi_currency = 1
 
-	converted_amt = _safe_flt(total_amt * flt(fx_rate), 2)
+	converted_amt = _safe_flt(total_amt * flt(fx_rate), tgt_prec)
 	if converted_amt <= 0:
-		converted_amt = _safe_flt(total_amt, 2)
+		converted_amt = _safe_flt(total_amt, tgt_prec)
 
 	default_cost_center = get_default_cost_center(je.company)
 
@@ -291,8 +303,7 @@ def create_journal_entry_from_lcv(source_lcv, mapping, linked_company, direction
 	je.flags.ignore_permissions = True
 	je.flags.ignore_mandatory = True
 	je.flags.ignore_account_permission = True
-	je.flags.ignore_validate = True
-	je.flags.ignore_links = True
+	je.flags.ict_system_sync = True
 	je.docstatus = 0
 	return je
 
@@ -358,8 +369,9 @@ def create_journal_entry(source_je, mapping, linked_company, direction):
 			fx_hint_map[(r_ccy, source_company_currency)] = r_fx
 			fx_hint_map[(source_company_currency, r_ccy)] = 1.0 / r_fx
 
+	tgt_prec = get_currency_precision(target_company_currency)
 	if source_company_currency == target_company_currency:
-		target_base_amount = _safe_flt(src_base_total, 2)
+		target_base_amount = _safe_flt(src_base_total, tgt_prec)
 	elif (
 		source_party_row
 		and getattr(source_party_row, "account_currency", None) == target_company_currency
@@ -371,15 +383,15 @@ def create_journal_entry(source_je, mapping, linked_company, direction):
 		target_base_amount = _safe_flt(
 			flt(getattr(source_party_row, "credit_in_account_currency", 0))
 			or flt(getattr(source_party_row, "debit_in_account_currency", 0)),
-			2,
+			tgt_prec,
 		)
 	else:
 		fx_src_to_tgt = (
 			fx_hint_map.get((source_company_currency, target_company_currency))
 			or extract_document_exchange_rate(source_je, source_company_currency, target_company_currency)
-			or get_intercompany_exchange_rate(source_company_currency, target_company_currency, je.posting_date)
+			or get_intercompany_exchange_rate(source_company_currency, target_company_currency, je.posting_date, raise_if_missing=True)
 		)
-		target_base_amount = _safe_flt(src_base_total * flt(fx_src_to_tgt), 2)
+		target_base_amount = _safe_flt(src_base_total * flt(fx_src_to_tgt), tgt_prec)
 
 	if source_company_currency != target_company_currency:
 		je.multi_currency = 1
@@ -416,8 +428,7 @@ def create_journal_entry(source_je, mapping, linked_company, direction):
 	je.flags.ignore_permissions = True
 	je.flags.ignore_mandatory = True
 	je.flags.ignore_account_permission = True
-	je.flags.ignore_validate = True
-	je.flags.ignore_links = True
+	je.flags.ict_system_sync = True
 
 	je.intercompany_linked_doc_doctype = source_je.doctype
 	je.intercompany_linked_doc_name = source_je.name
@@ -522,14 +533,15 @@ def _populate_mirrored_payment_references(pe, source_pe, target_company_currency
 		src_ref_ccy = src_ref_ccy or getattr(source_pe, "paid_to_account_currency", None) or getattr(source_pe, "paid_from_account_currency", None)
 		tgt_ref_ccy = info.get("currency") or pe_party_ccy or target_company_currency
 
+		ref_prec = get_currency_precision(tgt_ref_ccy)
 		if src_ref_ccy and tgt_ref_ccy and src_ref_ccy != tgt_ref_ccy:
 			fx = (
 				extract_document_exchange_rate(source_pe, src_ref_ccy, tgt_ref_ccy)
-				or get_intercompany_exchange_rate(src_ref_ccy, tgt_ref_ccy, pe.posting_date)
+				or get_intercompany_exchange_rate(src_ref_ccy, tgt_ref_ccy, pe.posting_date, raise_if_missing=True)
 			)
-			alloc = _safe_flt(src_alloc * flt(fx), 2)
+			alloc = _safe_flt(src_alloc * flt(fx), ref_prec)
 		else:
-			alloc = _safe_flt(src_alloc, 2)
+			alloc = _safe_flt(src_alloc, ref_prec)
 
 		outstanding = flt(info.get("outstanding_amount")) if info.get("outstanding_amount") is not None else alloc
 		if tgt_dt in ("Sales Invoice", "Purchase Invoice"):
@@ -539,7 +551,7 @@ def _populate_mirrored_payment_references(pe, source_pe, target_company_currency
 
 		if remaining_budget > 0:
 			alloc = min(alloc, remaining_budget)
-			remaining_budget = _safe_flt(remaining_budget - alloc, 2)
+			remaining_budget = _safe_flt(remaining_budget - alloc, ref_prec)
 
 		if alloc <= 0:
 			continue
@@ -625,25 +637,36 @@ def create_payment_entry(source_pe, mapping, linked_company, direction):
 			return 1.0
 		r = extract_document_exchange_rate(source_pe, c_from, c_to)
 		if not r:
-			r = get_intercompany_exchange_rate(c_from, c_to, pe.posting_date)
-		return _safe_flt(r or 1.0, 9)
+			r = get_intercompany_exchange_rate(c_from, c_to, pe.posting_date, raise_if_missing=True)
+		if not r or flt(r) <= 0:
+			frappe.throw(
+				_("Currency Exchange rate between <b>{0}</b> and <b>{1}</b> for date <b>{2}</b> is missing.").format(
+					c_from, c_to, pe.posting_date or nowdate()
+				),
+				title=_("Exchange Rate Required"),
+			)
+		return _safe_flt(r, 9)
+
+	pe_from_prec = get_currency_precision(pe.paid_from_account_currency)
+	pe_to_prec = get_currency_precision(pe.paid_to_account_currency)
+	pe_base_prec = get_currency_precision(target_company_currency)
 
 	pe.source_exchange_rate = _pe_rate(pe.paid_from_account_currency, target_company_currency)
 	pe.target_exchange_rate = _pe_rate(pe.paid_to_account_currency, target_company_currency)
 
 	fx_ref_to_paid_from = _pe_rate(ref_ccy, pe.paid_from_account_currency)
-	pe.paid_amount = _safe_flt(ref_amt * fx_ref_to_paid_from, 2)
+	pe.paid_amount = _safe_flt(ref_amt * fx_ref_to_paid_from, pe_from_prec)
 
-	base_paid_amt = _safe_flt(pe.paid_amount * flt(pe.source_exchange_rate), 2)
+	base_paid_amt = _safe_flt(pe.paid_amount * flt(pe.source_exchange_rate), pe_base_prec)
 	if pe.paid_to_account_currency == pe.paid_from_account_currency:
 		pe.received_amount = pe.paid_amount
 	elif pe.paid_to_account_currency == ref_ccy:
-		pe.received_amount = _safe_flt(ref_amt, 2)
+		pe.received_amount = _safe_flt(ref_amt, pe_to_prec)
 	else:
-		pe.received_amount = _safe_flt(base_paid_amt / (flt(pe.target_exchange_rate) or 1.0), 2)
+		pe.received_amount = _safe_flt(base_paid_amt / flt(pe.target_exchange_rate), pe_to_prec)
 
 	pe.base_paid_amount = base_paid_amt
-	pe.base_received_amount = _safe_flt(pe.received_amount * flt(pe.target_exchange_rate), 2)
+	pe.base_received_amount = _safe_flt(pe.received_amount * flt(pe.target_exchange_rate), pe_base_prec)
 
 	pe.reference_no = getattr(source_pe, "reference_no", None) or source_pe.name
 	pe.reference_date = getattr(source_pe, "reference_date", None) or pe.posting_date
@@ -658,8 +681,7 @@ def create_payment_entry(source_pe, mapping, linked_company, direction):
 	pe.flags.ignore_permissions = True
 	pe.flags.ignore_mandatory = True
 	pe.flags.ignore_account_permission = True
-	pe.flags.ignore_validate = True
-	pe.flags.ignore_links = True
+	pe.flags.ict_system_sync = True
 	pe.flags.ignore_party_validation = True
 	pe.flags.ignore_exchange_rate = True
 	pe.flags.ignore_pricing_rule = True
@@ -685,14 +707,17 @@ def _precalculate_mirrored_doc_totals(doc):
 		return
 
 	dt = getattr(doc, "doctype", None)
-	if dt == "Journal Entry":
-		company_ccy = None
-		if getattr(doc, "company", None) and hasattr(frappe, "db") and frappe.db:
-			try:
-				company_ccy = frappe.db.get_value("Company", doc.company, "default_currency")
-			except Exception:
-				company_ccy = None
+	doc_ccy = getattr(doc, "currency", None)
+	company_ccy = None
+	if getattr(doc, "company", None) and hasattr(frappe, "db") and frappe.db:
+		try:
+			company_ccy = frappe.db.get_value("Company", doc.company, "default_currency")
+		except Exception:
+			company_ccy = None
+	base_prec = get_currency_precision(company_ccy)
+	tx_prec = get_currency_precision(doc_ccy or company_ccy)
 
+	if dt == "Journal Entry":
 		for row in (doc.get("accounts") or []):
 			acct = row.get("account")
 			if not row.get("account_currency"):
@@ -708,9 +733,9 @@ def _precalculate_mirrored_doc_totals(doc):
 				_set_row_value(row, "exchange_rate", 1.0)
 			fx = flt(row.get("exchange_rate") or 1.0)
 			if abs(flt(row.get("debit"))) <= 0.0001 and abs(flt(row.get("debit_in_account_currency"))) > 0.0001:
-				_set_row_value(row, "debit", _safe_flt(flt(row.get("debit_in_account_currency")) * fx, 2))
+				_set_row_value(row, "debit", _safe_flt(flt(row.get("debit_in_account_currency")) * fx, base_prec))
 			if abs(flt(row.get("credit"))) <= 0.0001 and abs(flt(row.get("credit_in_account_currency"))) > 0.0001:
-				_set_row_value(row, "credit", _safe_flt(flt(row.get("credit_in_account_currency")) * fx, 2))
+				_set_row_value(row, "credit", _safe_flt(flt(row.get("credit_in_account_currency")) * fx, base_prec))
 
 		try:
 			if hasattr(doc, "set_amounts_in_company_currency"):
@@ -731,10 +756,10 @@ def _precalculate_mirrored_doc_totals(doc):
 
 		accounts = doc.get("accounts") or []
 		if accounts and abs(flt(doc.get("total_debit"))) <= 0.0001 and abs(flt(doc.get("total_credit"))) <= 0.0001:
-			doc.total_debit = _safe_flt(sum(flt(r.get("debit") or r.get("debit_in_account_currency")) for r in accounts), 2)
-			doc.total_credit = _safe_flt(sum(flt(r.get("credit") or r.get("credit_in_account_currency")) for r in accounts), 2)
+			doc.total_debit = _safe_flt(sum(flt(r.get("debit") or r.get("debit_in_account_currency")) for r in accounts), base_prec)
+			doc.total_credit = _safe_flt(sum(flt(r.get("credit") or r.get("credit_in_account_currency")) for r in accounts), base_prec)
 		if _has_row_field(doc, "difference") and doc.get("difference") is None:
-			_set_row_value(doc, "difference", _safe_flt(flt(doc.get("total_debit")) - flt(doc.get("total_credit")), 2))
+			_set_row_value(doc, "difference", _safe_flt(flt(doc.get("total_debit")) - flt(doc.get("total_credit")), base_prec))
 		return
 
 	if dt == "Stock Entry":
@@ -748,11 +773,11 @@ def _precalculate_mirrored_doc_totals(doc):
 			qty = flt(row.get("qty"))
 			brate = flt(row.get("basic_rate"))
 			if abs(flt(row.get("basic_amount"))) <= 0.0001 and qty and brate:
-				_set_row_value(row, "basic_amount", _safe_flt(qty * brate, 2))
+				_set_row_value(row, "basic_amount", _safe_flt(qty * brate, base_prec))
 			if abs(flt(row.get("amount"))) <= 0.0001 and (flt(row.get("basic_amount")) or flt(row.get("additional_cost"))):
-				_set_row_value(row, "amount", _safe_flt(flt(row.get("basic_amount")) + flt(row.get("additional_cost")), 2))
+				_set_row_value(row, "amount", _safe_flt(flt(row.get("basic_amount")) + flt(row.get("additional_cost")), base_prec))
 		if items and abs(flt(doc.get("total_amount"))) <= 0.0001:
-			total_val = _safe_flt(sum(flt(r.get("amount") or r.get("basic_amount")) for r in items), 2)
+			total_val = _safe_flt(sum(flt(r.get("amount") or r.get("basic_amount")) for r in items), base_prec)
 			if _has_row_field(doc, "total_amount"):
 				_set_row_value(doc, "total_amount", total_val)
 			if doc.get("purpose") == "Material Receipt" and _has_row_field(doc, "total_incoming_value"):
@@ -778,14 +803,14 @@ def _precalculate_mirrored_doc_totals(doc):
 		qty = flt(row.get("qty"))
 		rate = flt(row.get("rate"))
 		if abs(flt(row.get("amount"))) <= 0.0001 and qty and rate:
-			amt = _safe_flt(qty * rate, 2)
+			amt = _safe_flt(qty * rate, tx_prec)
 			_set_row_value(row, "amount", amt)
 			if _has_row_field(row, "base_rate"):
-				_set_row_value(row, "base_rate", _safe_flt(rate * conv_rate, 2))
+				_set_row_value(row, "base_rate", _safe_flt(rate * conv_rate, base_prec))
 			if _has_row_field(row, "base_amount"):
-				_set_row_value(row, "base_amount", _safe_flt(amt * conv_rate, 2))
+				_set_row_value(row, "base_amount", _safe_flt(amt * conv_rate, base_prec))
 	if items and abs(flt(doc.get("total"))) <= 0.0001:
-		total_amt = _safe_flt(sum(flt(r.get("amount")) for r in items), 2)
+		total_amt = _safe_flt(sum(flt(r.get("amount")) for r in items), tx_prec)
 		if _has_row_field(doc, "total"):
 			_set_row_value(doc, "total", total_amt)
 		if _has_row_field(doc, "net_total"):

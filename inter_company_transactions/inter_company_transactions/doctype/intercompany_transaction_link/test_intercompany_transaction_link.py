@@ -154,13 +154,16 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		self.assertEqual(get_intercompany_exchange_rate(None, "USD"), 1.0)
 
 	def test_multi_currency_rate_factor_safe_fallback(self):
-		"""Verify exchange rate resolver provides safe fallbacks when rates are not in DB"""
+		"""Verify exchange rate resolver throws cleanly instead of silently returning 1.0 when cross-currency rate is missing"""
 		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link import (
 			get_intercompany_exchange_rate,
 		)
-		rate = get_intercompany_exchange_rate("USD", "PKR", nowdate())
-		self.assertIsInstance(rate, float)
-		self.assertGreater(rate, 0)
+		with self.assertRaises(Exception) as ctx:
+			get_intercompany_exchange_rate("USD", "PKR", nowdate())
+		self.assertIn("USD", str(ctx.exception))
+		self.assertIn("PKR", str(ctx.exception))
+		# Optional explicit opt-out returns None rather than fabricated 1.0
+		self.assertIsNone(get_intercompany_exchange_rate("USD", "PKR", nowdate(), raise_if_missing=False))
 
 	def test_party_target_company_resolution(self):
 		"""Verify party-to-target-company mapping lookup across multiple sister companies"""
@@ -2049,12 +2052,28 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			def __getattr__(self, _name):
 				raise RuntimeError("object is not bound")
 
+		class _SignedRow(dict):
+			def get_password(self, fieldname, raise_exception=False):
+				return "test-hmac-secret" if fieldname == "hmac_secret" else None
+
+		signed_settings = frappe._dict({
+			"auto_submit_target_doc": 0,
+			"remote_sites": [_SignedRow(company_name="Main PKR Co", site_url="https://main.example.com", is_active=1, hmac_secret="*****")],
+		})
+		import hashlib as _hl, hmac as _hm, json as _js
+
+		def _sig_for(obj):
+			return _hm.new(b"test-hmac-secret", _js.dumps(obj, default=str).encode("utf-8"), _hl.sha256).hexdigest()
+
 		with patch.object(frappe, "new_doc", side_effect=make_doc), patch.object(
 			frappe, "get_all", side_effect=mock_get_all
 		), patch.object(
 			frappe, "has_permission", return_value=True
 		), patch.object(
-			frappe, "get_cached_doc", return_value=frappe._dict({"auto_submit_target_doc": 0})
+			frappe, "get_cached_doc", return_value=signed_settings
+		), patch(
+			"inter_company_transactions.sync._get_request_header_safe",
+			side_effect=lambda _h: _sig_for(payload),
 		), patch.object(
 			frappe, "request", UnboundProxy(), create=True
 		), patch.object(
@@ -2087,7 +2106,11 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 				"total_taxes_and_charges": 2750.0,
 				"taxes": [{"description": "Freight", "amount": 2750.0, "base_amount": 2750.0}],
 			}
-			lcv_resp = receive_remote_transaction(lcv_payload)
+			with patch(
+				"inter_company_transactions.sync._get_request_header_safe",
+				return_value=_sig_for(lcv_payload),
+			):
+				lcv_resp = receive_remote_transaction(lcv_payload)
 			self.assertTrue(lcv_resp["success"])
 			je_created = created[-1]
 			self.assertAlmostEqual(sum(flt(a.debit) for a in je_created.accounts), 10.0, places=2)
@@ -2099,7 +2122,10 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		), patch.object(
 			frappe, "has_permission", return_value=True
 		), patch.object(
-			frappe, "get_cached_doc", return_value=frappe._dict({"auto_submit_target_doc": 0})
+			frappe, "get_cached_doc", return_value=signed_settings
+		), patch(
+			"inter_company_transactions.sync._get_request_header_safe",
+			return_value=_sig_for(payload),
 		), patch.object(
 			frappe.db, "exists", side_effect=lambda dt, name=None, **kw: dt in ("Company", "Item", "Warehouse") or (dt == "DocType" and name == "Currency Exchange")
 		), patch.object(
@@ -2819,6 +2845,33 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 
 		messages = []
 
+		import hashlib as _hl, hmac as _hm, json as _js
+
+		class _JESignedRow(dict):
+			def get_password(self, fieldname, raise_exception=False):
+				return "je-hmac-secret" if fieldname == "hmac_secret" else None
+
+		rem_je_payload = {
+			"source_doctype": "Journal Entry",
+			"source_name": "REM-JV-001",
+			"source_company": "Main Co",
+			"target_company": "Sister Co",
+			"posting_date": "2026-11-22",
+			"source_company_currency": "PKR",
+			"currency": "PKR",
+			"accounts": [
+				{
+					"account_currency": "PKR",
+					"exchange_rate": 1.0,
+					"debit_in_account_currency": 1500.0,
+					"credit_in_account_currency": 0.0,
+					"debit": 1500.0,
+					"credit": 0.0,
+				}
+			],
+		}
+		rem_je_sig = _hm.new(b"je-hmac-secret", _js.dumps(rem_je_payload, default=str).encode("utf-8"), _hl.sha256).hexdigest()
+
 		with patch.object(frappe, "new_doc", side_effect=lambda dt: FakeJEDoc(dt)), patch.object(
 			frappe.db, "exists", side_effect=strict_exists
 		), patch.object(
@@ -2826,7 +2879,13 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		), patch.object(
 			frappe, "has_permission", return_value=True
 		), patch.object(
-			frappe, "get_cached_doc", return_value=frappe._dict({"auto_submit_target_doc": 0})
+			frappe, "get_cached_doc", return_value=frappe._dict({
+				"auto_submit_target_doc": 0,
+				"remote_sites": [_JESignedRow(company_name="Main Co", site_url="https://main.example.com", is_active=1, hmac_secret="*****")],
+			})
+		), patch(
+			"inter_company_transactions.sync._get_request_header_safe",
+			return_value=rem_je_sig,
 		), patch.object(
 			frappe, "msgprint", side_effect=lambda msg, **kw: messages.append(str(msg))
 		), patch.object(
@@ -2838,25 +2897,7 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			lcv_je = create_journal_entry_from_lcv(src_lcv, mapping, linked_co, "main_to_other")
 			self.assertEqual(lcv_je.voucher_type, "Journal Entry")
 
-			rem_resp = receive_remote_transaction({
-				"source_doctype": "Journal Entry",
-				"source_name": "REM-JV-001",
-				"source_company": "Main Co",
-				"target_company": "Sister Co",
-				"posting_date": "2026-11-22",
-				"source_company_currency": "PKR",
-				"currency": "PKR",
-				"accounts": [
-					{
-						"account_currency": "PKR",
-						"exchange_rate": 1.0,
-						"debit_in_account_currency": 1500.0,
-						"credit_in_account_currency": 0.0,
-						"debit": 1500.0,
-						"credit": 0.0,
-					}
-				],
-			})
+			rem_resp = receive_remote_transaction(rem_je_payload)
 			self.assertTrue(rem_resp["success"])
 
 		# Verify Netting Cycle also sets voucher_type='Journal Entry' without querying Journal Entry Type
@@ -3408,8 +3449,24 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			created_docs.append(d)
 			return d
 
+		import hashlib as _hl, hmac as _hm, json as _js
+
+		class _SOSignedRow(dict):
+			def get_password(self, fieldname, raise_exception=False):
+				return "so-hmac-secret" if fieldname == "hmac_secret" else None
+
+		rem_so_sig = _hm.new(b"so-hmac-secret", _js.dumps(remote_payload, default=str).encode("utf-8"), _hl.sha256).hexdigest()
+
 		with patch.object(frappe, "new_doc", side_effect=make_remote), patch.object(
 			frappe, "get_all", return_value=[]
+		), patch.object(
+			frappe, "get_cached_doc", return_value=frappe._dict({
+				"auto_submit_target_doc": 0,
+				"remote_sites": [_SOSignedRow(company_name="PKR Main Co", site_url="https://pkr.example.com", is_active=1, hmac_secret="*****")],
+			})
+		), patch(
+			"inter_company_transactions.sync._get_request_header_safe",
+			return_value=rem_so_sig,
 		), patch(
 			"inter_company_transactions.sync.resolve_counterparty_for_remote_source", return_value="Main PKR Supp"
 		), patch(
@@ -4813,4 +4870,285 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			self.assertEqual(mrows[0]["status"], "Synchronized")
 			self.assertEqual(mrows[1]["status"], "Synchronized")
 
+	def test_security_and_accounting_hardening_c1_c2_c3_h1_h2_h3_h4_m6_m7(self):
+		"""Verify mandatory FX/HMAC, cancel source_company filter, atomic netting/elim, no arbitrary fallbacks, strict TLS/SSRF, dynamic precision, and unique idempotency_key"""
+		import hashlib as _hl
+		import hmac as _hm
+		import json as _js
+		import os
+		import socket
+		import ssl
+		from unittest.mock import patch
+
+		from inter_company_transactions.inter_company_transactions.doctype.inter_company_elimination_run.inter_company_elimination_run import (
+			InterCompanyEliminationRun,
+			_resolve_non_cash_elimination_accounts,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.inter_company_netting_cycle.inter_company_netting_cycle import (
+			InterCompanyNettingCycle,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_builders import (
+			create_sales_invoice,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_utils import (
+			get_currency_precision,
+		)
+		from inter_company_transactions.sync import (
+			_build_strict_ssl_context,
+			cancel_remote_transaction,
+			get_or_create_intercompany_clearing_account,
+			push_cancellation_to_remote_site,
+			push_document_to_remote_site,
+			resolve_item_code_for_remote,
+		)
+
+		# C2a: Empty HMAC secret rejected on inbound & outbound
+		empty_hmac_settings = frappe._dict({"remote_sites": [frappe._dict({"company_name": "Remote Co", "is_active": 1, "hmac_secret": ""})]})
+		with patch.object(frappe, "get_cached_doc", return_value=empty_hmac_settings):
+			with self.assertRaises(Exception):
+				cancel_remote_transaction({"source_doctype": "Sales Order", "source_name": "SO-1", "source_company": "Remote Co"})
+		with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+			with self.assertRaises(Exception):
+				push_document_to_remote_site(frappe._dict({"doctype": "Sales Order", "name": "SO-1", "company": "A"}), "B", {"site_url": "https://example.com", "api_key": "k", "api_secret": "s", "hmac_secret": ""})
+			with self.assertRaises(Exception):
+				push_cancellation_to_remote_site(frappe._dict({"doctype": "Sales Order", "name": "SO-1", "company": "A"}), {"site_url": "https://example.com", "api_key": "k", "api_secret": "s", "hmac_secret": ""})
+
+		# C2b: cancel_remote_transaction requires source_company and filters query by it
+		class _SecretRow(dict):
+			def get_password(self, fn, raise_exception=False):
+				return "sec" if fn == "hmac_secret" else None
+
+		seen_cancel_filters = []
+		sec_settings = frappe._dict({"remote_sites": [_SecretRow(company_name="Remote Co", site_url="https://remote.example.com", is_active=1, hmac_secret="*****")]})
+		no_co_payload = _js.dumps({"source_doctype": "Sales Invoice", "source_name": "SINV-0001"})
+		no_co_sig = _hm.new(b"sec", no_co_payload.encode("utf-8"), _hl.sha256).hexdigest()
+		with patch.object(frappe, "get_cached_doc", return_value=sec_settings), patch(
+			"inter_company_transactions.sync._get_request_header_safe", return_value=no_co_sig
+		):
+			with self.assertRaises(Exception):
+				cancel_remote_transaction(no_co_payload)
+
+		with_co_payload = _js.dumps({"source_doctype": "Sales Invoice", "source_name": "SINV-0001", "source_company": "Remote Co"})
+		with_co_sig = _hm.new(b"sec", with_co_payload.encode("utf-8"), _hl.sha256).hexdigest()
+		def _cap_get_val(dt, filters, *a, **kw):
+			if dt == "Inter Company Document Reference":
+				seen_cancel_filters.append(filters)
+			return None
+		with patch.object(frappe, "get_cached_doc", return_value=sec_settings), patch(
+			"inter_company_transactions.sync._get_request_header_safe", return_value=with_co_sig
+		), patch.object(frappe.db, "get_value", side_effect=_cap_get_val):
+			cancel_remote_transaction(with_co_payload)
+		self.assertEqual(seen_cancel_filters[0].get("source_company"), "Remote Co")
+
+		# H2/H3: resolve_item_code_for_remote & get_or_create_intercompany_clearing_account never pick arbitrary fallbacks
+		with patch.object(frappe.db, "exists", return_value=False), patch.object(frappe.db, "get_value", return_value="WRONG-ITEM"):
+			with self.assertRaises(Exception):
+				resolve_item_code_for_remote("", "Target Co")
+			with self.assertRaises(Exception):
+				resolve_item_code_for_remote("MISSING-SKU", "Target Co")
+		with patch.object(frappe.db, "get_value", side_effect=lambda dt, flt, *a, **k: "Bank - TC" if dt == "Company" else None):
+			with self.assertRaises(Exception):
+				get_or_create_intercompany_clearing_account("Target Co")
+
+		# H2/H3: Elimination Run never picks arbitrary non-Elimination Asset/Liability & blocks overlapping runs
+		with patch.object(frappe.db, "get_value", side_effect=lambda dt, flt, *a, **k: None if "account_name" in (flt or {}) else "Fixed Asset - HC"):
+			asset_a, liab_a = _resolve_non_cash_elimination_accounts("Holding Co")
+			self.assertIsNone(asset_a)
+			self.assertIsNone(liab_a)
+
+		dup_run = frappe._dict({
+			"doctype": "Inter Company Elimination Run",
+			"name": "ELIM-NEW",
+			"consolidation_company": "Holding Co",
+			"from_date": "2026-11-01",
+			"to_date": "2026-11-30",
+			"elimination_type": "Intercompany AR / AP Elimination",
+		})
+		with patch.object(frappe.db, "table_exists", return_value=True), patch.object(
+			frappe, "get_all", return_value=[frappe._dict({"name": "ELIM-OLD", "from_date": "2026-11-01", "to_date": "2026-11-30", "elimination_type": "All (Full Consolidation)"})]
+		):
+			with self.assertRaises(Exception) as dup_ctx:
+				InterCompanyEliminationRun.validate(dup_run)
+			self.assertIn("ELIM-OLD", str(dup_ctx.exception))
+
+		# C3: Netting Cycle propagates submit failure (no silent half-submit / Settled status)
+		fail_cycle = frappe._dict({
+			"doctype": "Inter Company Netting Cycle",
+			"name": "NET-FAIL-1",
+			"docstatus": 1,
+			"settlement_date": "2026-11-24",
+			"status": "Draft",
+			"participating_companies": [frappe._dict({"company": "A"}), frappe._dict({"company": "B"})],
+			"invoices": [frappe._dict({"company": "A", "partner_company": "B", "invoice_type": "Sales Invoice", "invoice_name": "S1", "outstanding_amount": 100.0, "settled_amount": 100.0, "currency": "PKR"})],
+			"net_settlements": [],
+		})
+		fail_cycle.append = lambda tbl, row: fail_cycle[tbl].append(frappe._dict(row))
+		fail_cycle.db_set = lambda k, v=None, **kw: fail_cycle.update(k) if isinstance(k, dict) else fail_cycle.__setitem__(k, v)
+
+		class _FailingJE:
+			doctype = "Journal Entry"
+			name = "JE-FAIL-1"
+			accounts = []
+			flags = frappe._dict()
+			def append(self, _t, r): self.accounts.append(frappe._dict(r))
+			def insert(self, **kw): return self
+			def submit(self): raise RuntimeError("GL imbalance")
+
+		with patch.object(frappe, "new_doc", return_value=_FailingJE()), patch.object(
+			frappe, "get_cached_value", return_value="PKR"
+		), patch.object(
+			frappe,
+			"get_value",
+			side_effect=lambda dt, _flt, _fn=None, **_kw: (
+				frappe._dict({"main_company_account": "TMP - A", "main_company_supplier": "Supp B"})
+				if dt == "Intercompany Linked Company"
+				else "Acc - B"
+			),
+		), patch.object(
+			frappe.db, "get_value", return_value="PKR"
+		):
+			with self.assertRaises(RuntimeError):
+				InterCompanyNettingCycle.on_submit(fail_cycle)
+		self.assertNotEqual(fail_cycle.status, "Settled")
+
+		# H1: Builders use scoped ict_system_sync and never set blanket ignore_validate/ignore_links
+		si_mock = frappe._dict({"doctype": "Sales Invoice", "flags": frappe._dict(), "items": [], "append": lambda _t, r: si_mock["items"].append(frappe._dict(r)), "set_missing_values": lambda **k: None})
+		src_pi = frappe._dict({"doctype": "Purchase Invoice", "name": "PI-1", "company": "Co B", "currency": "PKR", "posting_date": "2026-11-24", "items": []})
+		mapping = frappe._dict({"main_company": "Co A"})
+		lc = frappe._dict({"company": "Co B", "main_company_customer": "Cust B"})
+		with patch.object(frappe, "new_doc", return_value=si_mock), patch.object(
+			frappe.db, "get_value", side_effect=lambda dt, _n, fn=None, **k: "PKR" if fn == "default_currency" else None
+		):
+			built_si = create_sales_invoice(src_pi, mapping, lc, "other_to_main")
+		self.assertTrue(built_si.flags.get("ict_system_sync"))
+		self.assertFalse(built_si.flags.get("ignore_validate"))
+		self.assertFalse(built_si.flags.get("ignore_links"))
+
+		# H4: Dynamic currency precision (KWD=3, JPY=0, fallback=2)
+		with patch.object(frappe.db, "exists", return_value=True), patch.object(
+			frappe.db, "get_value", side_effect=lambda _dt, ccy, _fn: {"KWD": 1000, "JPY": 1, "USD": 100}.get(ccy)
+		):
+			self.assertEqual(get_currency_precision("KWD"), 3)
+			self.assertEqual(get_currency_precision("JPY"), 0)
+			self.assertEqual(get_currency_precision("USD"), 2)
+
+		# M6: idempotency_key has unique=1 in DocType JSON
+		ref_json_path = os.path.join(
+			os.path.dirname(os.path.dirname(__file__)),
+			"inter_company_document_reference",
+			"inter_company_document_reference.json",
+		)
+		with open(ref_json_path, encoding="utf-8") as fh:
+			ref_meta = _js.load(fh)
+		idem_field = next(f for f in ref_meta["fields"] if f["fieldname"] == "idempotency_key")
+		self.assertEqual(idem_field.get("unique"), 1)
+
+		# M7: Outbound push blocks SSRF loopback/metadata IPs & SSL context enforces strict verification
+		ctx = _build_strict_ssl_context()
+		self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+		self.assertTrue(ctx.check_hostname)
+		with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]):
+			with self.assertRaises(Exception):
+				push_document_to_remote_site(frappe._dict({"doctype": "Sales Order", "name": "SO-1", "company": "A"}), "B", {"site_url": "http://169.254.169.254", "api_key": "k", "api_secret": "s", "hmac_secret": "sec"})
+			with self.assertRaises(Exception):
+				push_cancellation_to_remote_site(frappe._dict({"doctype": "Sales Order", "name": "SO-1", "company": "A"}), {"site_url": "http://169.254.169.254", "api_key": "k", "api_secret": "s", "hmac_secret": "sec"})
+
+	def test_strict_hmac_site_matching_company_perm_and_exchange_rate_date_cutoff(self):
+		"""Verify strict per-site HMAC matching (no all_secrets fallback), Company read permission check, and no undated FX fallback"""
+		import hashlib as _hl
+		import hmac as _hm
+		import json as _js
+		from unittest.mock import patch
+
+		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_currency import (
+			lookup_intercompany_exchange_rate,
+		)
+		from inter_company_transactions.sync import (
+			_verify_remote_hmac_signature,
+			receive_remote_transaction,
+		)
+
+		class _SiteSecretRow(dict):
+			def get_password(self, fn, raise_exception=False):
+				return self.get("_raw_secret") if fn == "hmac_secret" else None
+
+		settings = frappe._dict({
+			"remote_sites": [
+				_SiteSecretRow(company_name="Site A Co", site_url="https://site-a.example.com", is_active=1, hmac_secret="*****", _raw_secret="secret-a"),
+				_SiteSecretRow(company_name="Site B Co", site_url="https://site-b.example.com", is_active=1, hmac_secret="*****", _raw_secret="secret-b"),
+			]
+		})
+
+		# 1a. Payload claiming unknown company signed with Site A's secret must be rejected
+		unknown_payload = _js.dumps({"source_company": "Unknown Co", "source_site_url": "https://evil.example.com"})
+		sig_a_unknown = _hm.new(b"secret-a", unknown_payload.encode("utf-8"), _hl.sha256).hexdigest()
+		with patch.object(frappe, "get_cached_doc", return_value=settings), patch(
+			"inter_company_transactions.sync._get_request_header_safe", return_value=sig_a_unknown
+		):
+			with self.assertRaises(Exception):
+				_verify_remote_hmac_signature(_js.loads(unknown_payload), unknown_payload)
+
+		# 1b. Payload claiming Site B signed with Site A's secret must be rejected
+		cross_payload = _js.dumps({"source_company": "Site B Co", "source_site_url": "https://site-b.example.com"})
+		sig_a_cross = _hm.new(b"secret-a", cross_payload.encode("utf-8"), _hl.sha256).hexdigest()
+		with patch.object(frappe, "get_cached_doc", return_value=settings), patch(
+			"inter_company_transactions.sync._get_request_header_safe", return_value=sig_a_cross
+		):
+			with self.assertRaises(Exception):
+				_verify_remote_hmac_signature(_js.loads(cross_payload), cross_payload)
+
+		# 1c. Payload claiming Site B signed with Site B's secret passes
+		sig_b_valid = _hm.new(b"secret-b", cross_payload.encode("utf-8"), _hl.sha256).hexdigest()
+		with patch.object(frappe, "get_cached_doc", return_value=settings), patch(
+			"inter_company_transactions.sync._get_request_header_safe", return_value=sig_b_valid
+		):
+			_verify_remote_hmac_signature(_js.loads(cross_payload), cross_payload)
+
+		# 1d. receive_remote_transaction enforces Company read permission check
+		rx_payload = _js.dumps({
+			"source_doctype": "Sales Order",
+			"source_name": "SO-900",
+			"source_company": "Site B Co",
+			"source_site_url": "https://site-b.example.com",
+			"target_company": "Restricted Co",
+		})
+		rx_sig = _hm.new(b"secret-b", rx_payload.encode("utf-8"), _hl.sha256).hexdigest()
+		perm_calls = []
+
+		def _check_perm(dt, ptype="read", doc=None, throw=False):
+			perm_calls.append((dt, ptype, doc, throw))
+			if dt == "Company" and ptype == "read" and doc == "Restricted Co":
+				frappe.throw("No read permission on Company", exc=frappe.PermissionError)
+			return True
+
+		with patch.object(frappe, "get_cached_doc", return_value=settings), patch(
+			"inter_company_transactions.sync._get_request_header_safe", return_value=rx_sig
+		), patch.object(frappe.db, "exists", side_effect=lambda dt, name=None, **kw: dt == "Company" and name == "Restricted Co"), patch.object(
+			frappe, "has_permission", side_effect=_check_perm
+		):
+			with self.assertRaises(frappe.PermissionError):
+				receive_remote_transaction(rx_payload)
+
+		self.assertEqual(
+			perm_calls[:2],
+			[("Purchase Order", "create", None, True), ("Company", "read", "Restricted Co", True)],
+		)
+
+		# 2. lookup_intercompany_exchange_rate must never omit date <= tx_date filter
+		seen_filters = []
+
+		def _future_only_get_all(dt, filters=None, **kw):
+			if dt == "Currency Exchange":
+				seen_filters.append(dict(filters or {}))
+			return []
+
+		with patch.object(
+			frappe.db, "exists", side_effect=lambda dt, name=None, **kw: dt == "DocType" and name == "Currency Exchange"
+		), patch.object(frappe, "get_all", side_effect=_future_only_get_all):
+			rate = lookup_intercompany_exchange_rate("USD", "PKR", "2026-10-01")
+
+		self.assertIsNone(rate)
+		self.assertEqual(len(seen_filters), 2)
+		for flt_item in seen_filters:
+			self.assertEqual(flt_item.get("date"), ["<=", "2026-10-01"])
 

@@ -78,26 +78,6 @@ def lookup_intercompany_exchange_rate(from_currency, to_currency, transaction_da
 		)
 		if inv and flt(inv[0].get("exchange_rate")) > 0:
 			return _safe_flt(1.0 / flt(inv[0].get("exchange_rate")), 9)
-
-		fwd_any = frappe.get_all(
-			"Currency Exchange",
-			filters={"from_currency": from_ccy, "to_currency": to_ccy},
-			fields=["exchange_rate"],
-			order_by="date desc",
-			limit=1,
-		)
-		if fwd_any and flt(fwd_any[0].get("exchange_rate")) > 0:
-			return _safe_flt(fwd_any[0].get("exchange_rate"), 9)
-
-		inv_any = frappe.get_all(
-			"Currency Exchange",
-			filters={"from_currency": to_ccy, "to_currency": from_ccy},
-			fields=["exchange_rate"],
-			order_by="date desc",
-			limit=1,
-		)
-		if inv_any and flt(inv_any[0].get("exchange_rate")) > 0:
-			return _safe_flt(1.0 / flt(inv_any[0].get("exchange_rate")), 9)
 	except Exception as e:
 		frappe.logger().warning(f"Currency Exchange lookup error ({from_ccy}->{to_ccy} on {tx_date}): {e!s}")
 
@@ -192,10 +172,11 @@ def extract_document_exchange_rate(doc, from_currency, to_currency):
 	return None
 
 
-def get_intercompany_exchange_rate(from_currency, to_currency, transaction_date=None, raise_if_missing=False):
+def get_intercompany_exchange_rate(from_currency, to_currency, transaction_date=None, raise_if_missing=True):
 	"""
 	Safely resolve the exchange rate from `from_currency` to `to_currency`.
-	Queries Currency Exchange in both directions cleanly without trigger msgprint spam.
+	Queries Currency Exchange in both directions cleanly without triggering msgprint spam.
+	Raises when currencies differ and no rate exists unless raise_if_missing=False is passed explicitly.
 	"""
 	if not from_currency or not to_currency or from_currency == to_currency:
 		return 1.0
@@ -214,7 +195,7 @@ def get_intercompany_exchange_rate(from_currency, to_currency, transaction_date=
 			title=_("Exchange Rate Required"),
 		)
 
-	return 1.0
+	return None
 
 
 def check_intercompany_exchange_rate_impl(
@@ -427,29 +408,41 @@ def resolve_intercompany_currency_and_rate(source_doc, target_company, party_typ
 	else:
 		conversion_rate = (
 			extract_document_exchange_rate(source_doc, target_currency, target_company_currency)
-			or get_intercompany_exchange_rate(target_currency, target_company_currency, date)
+			or get_intercompany_exchange_rate(target_currency, target_company_currency, date, raise_if_missing=True)
 		)
-		if not conversion_rate or conversion_rate <= 0:
-			conversion_rate = 1.0
+		if not conversion_rate or flt(conversion_rate) <= 0:
+			frappe.throw(
+				_("Exchange rate between <b>{0}</b> and <b>{1}</b> for date <b>{2}</b> is missing.").format(
+					target_currency, target_company_currency, date or nowdate()
+				),
+				title=_("Exchange Rate Required"),
+			)
 
 	if source_currency == target_currency:
 		rate_factor = 1.0
 	else:
 		rate_factor = (
 			extract_document_exchange_rate(source_doc, source_currency, target_currency)
-			or get_intercompany_exchange_rate(source_currency, target_currency, date)
+			or get_intercompany_exchange_rate(source_currency, target_currency, date, raise_if_missing=True)
 		)
-		if not rate_factor or rate_factor <= 0:
-			rate_factor = 1.0
+		if not rate_factor or flt(rate_factor) <= 0:
+			frappe.throw(
+				_("Exchange rate between <b>{0}</b> and <b>{1}</b> for date <b>{2}</b> is missing.").format(
+					source_currency, target_currency, date or nowdate()
+				),
+				title=_("Exchange Rate Required"),
+			)
 
-	return target_currency, (_safe_flt(conversion_rate, 9) or 1.0), (_safe_flt(rate_factor, 9) or 1.0)
+	return target_currency, _safe_flt(conversion_rate, 9), _safe_flt(rate_factor, 9)
 
 
 def _preserve_intercompany_currency_after_defaults(target_doc, target_currency, conversion_rate, date=None, source_doc=None):
 	"""Re-apply exact intercompany currency and conversion_rate after ERPNext set_missing_values."""
 	if not target_doc:
 		return
-	conversion_rate = _safe_flt(conversion_rate, 9) or 1.0
+	if flt(conversion_rate) <= 0:
+		frappe.throw(_("Exchange rate must be greater than zero."), title=_("Exchange Rate Required"))
+	conversion_rate = _safe_flt(conversion_rate, 9)
 	if hasattr(target_doc, "currency") or isinstance(target_doc, dict):
 		target_doc.currency = target_currency
 	if hasattr(target_doc, "conversion_rate") or isinstance(target_doc, dict):
@@ -464,7 +457,7 @@ def _preserve_intercompany_currency_after_defaults(target_doc, target_currency, 
 			if abs(flt(getattr(target_doc, "plc_conversion_rate", 0))) <= 0:
 				target_doc.plc_conversion_rate = (
 					extract_document_exchange_rate(source_doc, plc, tgt_comp_ccy)
-					or get_intercompany_exchange_rate(plc, tgt_comp_ccy, date)
+					or get_intercompany_exchange_rate(plc, tgt_comp_ccy, date, raise_if_missing=True)
 				)
 		else:
 			target_doc.plc_conversion_rate = 1.0

@@ -62,7 +62,6 @@ def create_document_reference(source_doc, target_doc):
 				"target_company": target_doc.company,
 			})
 			ref_doc.flags.ignore_permissions = True
-			ref_doc.flags.ignore_links = True
 			ref_doc.flags.ignore_mandatory = True
 			ref_doc.insert(ignore_permissions=True)
 	except Exception as e:
@@ -654,8 +653,7 @@ def cancel_linked_documents(doc, method=None):
 			target_doc.flags.ignore_permissions = True
 			target_doc.flags.ignore_mandatory = True
 			target_doc.flags.ignore_account_permission = True
-			target_doc.flags.ignore_validate = True
-			target_doc.flags.ignore_links = True
+			target_doc.flags.ict_system_sync = True
 			target_doc.flags.ignore_validate_update_after_submit = True
 			target_doc.flags.ignore_workflow = True
 			target_doc.flags.intercompany_auto_cancel = True

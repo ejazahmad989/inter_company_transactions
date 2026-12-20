@@ -109,7 +109,7 @@ def create_sales_invoice(source_doc, mapping, linked_company, direction, setting
 	default_income_account = frappe.db.get_value("Company", si.company, "default_income_account")
 	default_cost_center = get_default_cost_center(si.company)
 
-	for item in getattr(source_doc, "items", []):
+	for item in (source_doc.get("items") or []):
 		target_item = resolve_intercompany_target_item(
 			item,
 			si.company,
@@ -142,8 +142,7 @@ def create_sales_invoice(source_doc, mapping, linked_company, direction, setting
 	si.flags.ignore_permissions = True
 	si.flags.ignore_mandatory = True
 	si.flags.ignore_account_permission = True
-	si.flags.ignore_validate = True
-	si.flags.ignore_links = True
+	si.flags.ict_system_sync = True
 	si.flags.ignore_pricing_rule = True
 	si.flags.ignore_party_validation = True
 
@@ -194,7 +193,7 @@ def create_purchase_invoice(source_doc, mapping, linked_company, direction, sett
 	default_expense_account = frappe.db.get_value("Company", pi.company, "default_expense_account")
 	default_cost_center = get_default_cost_center(pi.company)
 
-	for item in getattr(source_doc, "items", []):
+	for item in (source_doc.get("items") or []):
 		target_item = resolve_intercompany_target_item(
 			item,
 			pi.company,
@@ -227,8 +226,7 @@ def create_purchase_invoice(source_doc, mapping, linked_company, direction, sett
 	pi.flags.ignore_permissions = True
 	pi.flags.ignore_mandatory = True
 	pi.flags.ignore_account_permission = True
-	pi.flags.ignore_validate = True
-	pi.flags.ignore_links = True
+	pi.flags.ict_system_sync = True
 	pi.flags.ignore_pricing_rule = True
 	pi.flags.ignore_party_validation = True
 
@@ -294,8 +292,7 @@ def create_purchase_order(sales_order, mapping, linked_company, direction, setti
 	po.flags.ignore_permissions = True
 	po.flags.ignore_mandatory = True
 	po.flags.ignore_account_permission = True
-	po.flags.ignore_validate = True
-	po.flags.ignore_links = True
+	po.flags.ict_system_sync = True
 	po.flags.ignore_pricing_rule = True
 	po.flags.ignore_party_validation = True
 
@@ -361,8 +358,7 @@ def create_sales_order(purchase_order, mapping, linked_company, direction, setti
 	so.flags.ignore_permissions = True
 	so.flags.ignore_mandatory = True
 	so.flags.ignore_account_permission = True
-	so.flags.ignore_validate = True
-	so.flags.ignore_links = True
+	so.flags.ict_system_sync = True
 	so.flags.ignore_pricing_rule = True
 	so.flags.ignore_party_validation = True
 
@@ -434,8 +430,7 @@ def create_delivery_note(purchase_receipt, mapping, linked_company, direction, s
 	dn.flags.ignore_permissions = True
 	dn.flags.ignore_mandatory = True
 	dn.flags.ignore_account_permission = True
-	dn.flags.ignore_validate = True
-	dn.flags.ignore_links = True
+	dn.flags.ict_system_sync = True
 	dn.flags.ignore_pricing_rule = True
 	dn.flags.ignore_party_validation = True
 
@@ -507,8 +502,7 @@ def create_purchase_receipt(delivery_note, mapping, linked_company, direction, s
 	pr.flags.ignore_permissions = True
 	pr.flags.ignore_mandatory = True
 	pr.flags.ignore_account_permission = True
-	pr.flags.ignore_validate = True
-	pr.flags.ignore_links = True
+	pr.flags.ict_system_sync = True
 	pr.flags.ignore_pricing_rule = True
 	pr.flags.ignore_party_validation = True
 
@@ -568,8 +562,7 @@ def create_quotation(supplier_quotation, mapping, linked_company, direction, set
 	q.flags.ignore_permissions = True
 	q.flags.ignore_mandatory = True
 	q.flags.ignore_account_permission = True
-	q.flags.ignore_validate = True
-	q.flags.ignore_links = True
+	q.flags.ict_system_sync = True
 	q.flags.ignore_pricing_rule = True
 	q.flags.ignore_party_validation = True
 
@@ -626,11 +619,13 @@ def create_supplier_quotation(quotation, mapping, linked_company, direction, set
 				)
 				if ip_row and flt(ip_row.get("price_list_rate")) > 0:
 					ip_fx = (
-						get_intercompany_exchange_rate(ip_row.get("currency"), target_currency, sq.transaction_date)
+						get_intercompany_exchange_rate(
+							ip_row.get("currency"), target_currency, sq.transaction_date, raise_if_missing=True
+						)
 						if ip_row.get("currency") and target_currency and ip_row.get("currency") != target_currency
 						else 1.0
 					)
-					item_rate = flt(ip_row.get("price_list_rate")) * flt(ip_fx or 1.0)
+					item_rate = flt(ip_row.get("price_list_rate")) * flt(ip_fx)
 			if item_rate <= 0 and t_code:
 				std_rate = flt(frappe.db.get_value("Item", t_code, "standard_rate"))
 				if std_rate > 0:
@@ -657,8 +652,7 @@ def create_supplier_quotation(quotation, mapping, linked_company, direction, set
 	sq.flags.ignore_permissions = True
 	sq.flags.ignore_mandatory = True
 	sq.flags.ignore_account_permission = True
-	sq.flags.ignore_validate = True
-	sq.flags.ignore_links = True
+	sq.flags.ict_system_sync = True
 	sq.flags.ignore_pricing_rule = True
 	sq.flags.ignore_party_validation = True
 
