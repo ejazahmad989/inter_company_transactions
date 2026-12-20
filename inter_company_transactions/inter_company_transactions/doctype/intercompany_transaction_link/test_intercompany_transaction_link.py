@@ -4818,10 +4818,12 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 				return refs
 			return []
 
-		def fake_get_val(dt, name, fields=None, as_dict=False):
+		def fake_get_val(dt, name, fields=None, as_dict=False, **kwargs):
 			if dt == "Company":
 				return "PKR" if name == "AYP GROUP" else "USD"
-			return frappe._dict(docs[(dt, name)])
+			if (dt, name) in docs:
+				return frappe._dict(docs[(dt, name)])
+			return None
 
 		def fake_fx(from_ccy, to_ccy, tx_date=None):
 			if from_ccy == "USD" and to_ccy == "PKR":
@@ -4832,6 +4834,8 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 
 		with patch.object(frappe, "get_all", side_effect=fake_get_all), patch.object(
 			frappe, "get_meta", side_effect=lambda dt: FakeMeta(dt)
+		), patch.object(
+			frappe, "get_system_settings", return_value=None
 		), patch.object(
 			frappe.db, "exists", side_effect=lambda dt, name=None, **kw: (dt, name) in docs
 		), patch.object(
