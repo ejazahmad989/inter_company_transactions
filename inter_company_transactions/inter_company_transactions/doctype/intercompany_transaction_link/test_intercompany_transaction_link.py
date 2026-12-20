@@ -5027,7 +5027,13 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		mapping = frappe._dict({"main_company": "Co A"})
 		lc = frappe._dict({"company": "Co B", "main_company_customer": "Cust B"})
 		with patch.object(frappe, "new_doc", return_value=si_mock), patch.object(
-			frappe.db, "get_value", side_effect=lambda dt, _n, fn=None, **k: "PKR" if fn == "default_currency" else None
+			frappe, "get_all", return_value=[]
+		), patch.object(
+			frappe.db,
+			"get_value",
+			side_effect=lambda dt=None, _n=None, fn=None, **k: (
+				"PKR" if (fn or k.get("fieldname")) == "default_currency" else None
+			),
 		):
 			built_si = create_sales_invoice(src_pi, mapping, lc, "other_to_main")
 		self.assertTrue(built_si.flags.get("ict_system_sync"))
@@ -5036,7 +5042,11 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 
 		# H4: Dynamic currency precision (KWD=3, JPY=0, fallback=2)
 		with patch.object(frappe.db, "exists", return_value=True), patch.object(
-			frappe.db, "get_value", side_effect=lambda _dt, ccy, _fn: {"KWD": 1000, "JPY": 1, "USD": 100}.get(ccy)
+			frappe.db,
+			"get_value",
+			side_effect=lambda _dt=None, ccy=None, _fn=None, **k: {"KWD": 1000, "JPY": 1, "USD": 100}.get(
+				ccy if ccy is not None else k.get("filters")
+			),
 		):
 			self.assertEqual(get_currency_precision("KWD"), 3)
 			self.assertEqual(get_currency_precision("JPY"), 0)
@@ -5204,6 +5214,10 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		orig_conf = dict(frappe.conf) if isinstance(getattr(frappe, "conf", None), dict) else {}
 		orig_local_conf = dict(frappe.local.conf) if isinstance(getattr(getattr(frappe, "local", None), "conf", None), dict) else {}
 		orig_in_test = getattr(frappe, "in_test", False)
+		orig_flags_in_test = (
+			getattr(frappe.flags, "in_test", False) if getattr(frappe, "flags", None) is not None else False
+		)
+		orig_get_value = frappe.db.get_value
 
 		def _set_plan(val, key="inter_company_transactions_plan", in_test_val=True):
 			frappe.conf.pop("inter_company_transactions_plan", None)
@@ -5213,10 +5227,19 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			if val is not None:
 				frappe.conf[key] = val
 			frappe.in_test = in_test_val
+			if getattr(frappe, "flags", None) is not None:
+				frappe.flags.in_test = in_test_val
 
-		def _mock_ccy(dt, name, fn=None, **kw):
-			if dt == "Company" and fn == "default_currency":
-				return "USD" if "USD" in str(name) else "PKR"
+		def _mock_ccy(dt=None, name=None, fn=None, **kw):
+			q_dt = dt if dt is not None else kw.get("doctype")
+			q_name = name if name is not None else kw.get("filters")
+			q_fn = fn if fn is not None else kw.get("fieldname")
+			if q_dt == "Company" and q_fn == "default_currency":
+				return "USD" if "USD" in str(q_name) else "PKR"
+			if q_dt == "DocType":
+				if dt is None:
+					return orig_get_value(**kw)
+				return orig_get_value(dt, name, fn, **kw)
 			return None
 
 		try:
@@ -5269,6 +5292,7 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 
 				# populate_default_transaction_types on Basic only adds core 4 pairs
 				basic_link = IntercompanyTransactionLink({"doctype": "Intercompany Transaction Link", "transaction_types": []})
+				basic_link.flags.ignore_permissions = True
 				added = basic_link.populate_default_transaction_types()
 				self.assertEqual(added, 4)
 
@@ -5350,5 +5374,7 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			frappe.local.conf.clear()
 			frappe.local.conf.update(orig_local_conf)
 			frappe.in_test = orig_in_test
+			if getattr(frappe, "flags", None) is not None:
+				frappe.flags.in_test = orig_flags_in_test
 
 
