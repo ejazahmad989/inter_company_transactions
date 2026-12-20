@@ -164,9 +164,9 @@ class IntercompanyTransactionLink(Document):
 				count += 1
 			self.name = name
 		else:
-			from frappe.model.naming import set_new_name
+			from frappe.model.naming import make_autoname
 
-			set_new_name(self)
+			self.name = make_autoname("ICT-LINK-.#####", doctype=self.doctype)
 
 	def before_insert(self):
 		self.set_sister_company()
