@@ -262,14 +262,4 @@ if __name__ == "__main__":
     script_dir = os.path.dirname(os.path.abspath(__file__))
     target_public = os.path.join(script_dir, "public", "Inter_Company_Transactions_User_Guide.pdf")
     out = sys.argv[1] if len(sys.argv) > 1 else target_public
-    pdf_path = create_pdf(out)
-
-    # Also copy to root for quick access
-    root_pdf = os.path.join(script_dir, "..", "Inter_Company_Transactions_User_Guide.pdf")
-    try:
-        import shutil
-        shutil.copyfile(pdf_path, root_pdf)
-        print(f"Copied to root: {root_pdf}")
-    except Exception as e:
-        print(f"Notice: {e}")
-
+    create_pdf(out)

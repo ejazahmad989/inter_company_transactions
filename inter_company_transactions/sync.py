@@ -231,7 +231,7 @@ def _validate_remote_url_ssrf(site_url):
 	try:
 		addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
 	except (socket.gaierror, ValueError) as e:
-		frappe.throw(_("DNS lookup failed for remote host '{0}': {1}").format(hostname, e))
+		frappe.throw(_("DNS lookup failed for remote host '{0}': {1}").format(hostname, str(e)))
 	if not addr_infos:
 		frappe.throw(_("No address records returned for remote host '{0}'.").format(hostname))
 	blocked_ips = []

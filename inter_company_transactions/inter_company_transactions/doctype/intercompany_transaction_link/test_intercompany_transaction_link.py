@@ -5118,7 +5118,7 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		def _check_perm(dt, ptype="read", doc=None, throw=False):
 			perm_calls.append((dt, ptype, doc, throw))
 			if dt == "Company" and ptype == "read" and doc == "Restricted Co":
-				frappe.throw("No read permission on Company", exc=frappe.PermissionError)
+				frappe.throw(frappe._("No read permission on Company"), exc=frappe.PermissionError)
 			return True
 
 		with patch.object(frappe, "get_cached_doc", return_value=settings), patch(

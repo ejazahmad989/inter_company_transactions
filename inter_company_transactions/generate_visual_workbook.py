@@ -9,7 +9,6 @@ Usage:
 """
 
 import base64
-import shutil
 from pathlib import Path
 
 
@@ -1012,16 +1011,13 @@ def main():
         logo_svg = None
 
     public_pdf = script_dir / "public" / "Inter_Company_Transactions_Visual_Workbook.pdf"
-    root_pdf = repo_root / "Inter_Company_Transactions_Visual_Workbook.pdf"
     public_pdf.parent.mkdir(parents=True, exist_ok=True)
 
     html = build_html(screenshots_dir, logo_svg_path=logo_svg)
     render_pdf_with_playwright(html, public_pdf)
-    shutil.copyfile(public_pdf, root_pdf)
 
     size_kb = public_pdf.stat().st_size / 1024
     print(f"Generated {public_pdf} ({size_kb:.1f} KB)")
-    print(f"Copied to {root_pdf}")
 
 
 if __name__ == "__main__":
