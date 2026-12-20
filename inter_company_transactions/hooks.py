@@ -169,6 +169,33 @@ doc_events = {
         "before_cancel": f"{_ICT_BASE}.validate_intercompany_cancellation",
         "on_cancel": f"{_ICT_BASE}.cancel_linked_documents",
         "on_trash": f"{_ICT_BASE}.cleanup_intercompany_links_on_trash",
-    }
+    },
+    "Transfer Pricing Policy": {
+        "before_insert": "inter_company_transactions.plan.enforce_transfer_pricing_policy",
+        "validate": "inter_company_transactions.plan.enforce_transfer_pricing_policy",
+    },
+    "Inter Company Netting Cycle": {
+        "before_insert": "inter_company_transactions.plan.enforce_netting_cycle",
+        "validate": "inter_company_transactions.plan.enforce_netting_cycle",
+    },
+    "Inter Company Elimination Run": {
+        "before_insert": "inter_company_transactions.plan.enforce_elimination_run",
+        "validate": "inter_company_transactions.plan.enforce_elimination_run",
+    },
+    "Inter Company Remote Site": {
+        "before_insert": "inter_company_transactions.plan.enforce_remote_site",
+        "validate": "inter_company_transactions.plan.enforce_remote_site",
+    },
+    "Role Replication": {
+        "before_insert": "inter_company_transactions.plan.enforce_role_replication",
+        "validate": "inter_company_transactions.plan.enforce_role_replication",
+    },
+    "Inter Company Settings": {
+        "validate": "inter_company_transactions.plan.enforce_settings",
+    },
+    "Intercompany Transaction Link": {
+        "before_insert": "inter_company_transactions.plan.enforce_transaction_link",
+        "validate": "inter_company_transactions.plan.enforce_transaction_link",
+    },
 }
 

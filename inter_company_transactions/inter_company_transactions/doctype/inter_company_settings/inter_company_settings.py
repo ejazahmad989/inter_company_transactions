@@ -12,6 +12,11 @@ from frappe.utils import cint, flt
 
 
 class InterCompanySettings(Document):
+	def validate(self):
+		from inter_company_transactions.plan import validate_settings_for_plan
+
+		validate_settings_for_plan(self)
+
 	@frappe.whitelist()
 	def get_enterprise_health_check(self):
 		return get_enterprise_health_check()
@@ -110,6 +115,9 @@ def test_remote_site_connection(site_url: str, api_key: str, api_secret: str, ve
 	Delegates to diagnose_remote_site_connectivity for deep diagnostic.
 	"""
 	frappe.only_for("System Manager")
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	from inter_company_transactions.sync import diagnose_remote_site_connectivity
 	resolved_secret = _resolve_saved_remote_api_secret(site_url, api_key, api_secret)
 	return diagnose_remote_site_connectivity(site_url, api_key, resolved_secret, verify_ssl=verify_ssl)
@@ -126,6 +134,9 @@ def diagnose_network_and_firewall(
 	Runs full multi-layer socket, DNS, SSL, and firewall diagnostics.
 	"""
 	frappe.only_for("System Manager")
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	from inter_company_transactions.sync import diagnose_remote_site_connectivity
 	resolved_secret = _resolve_saved_remote_api_secret(site_url, api_key, api_secret)
 	return diagnose_remote_site_connectivity(site_url, api_key, resolved_secret, verify_ssl=verify_ssl)
@@ -137,6 +148,9 @@ def receive_intercompany_webhook(payload: str | dict):
 	Receives cross-site intercompany transaction payloads via REST API/Webhook,
 	delegating to idempotent sync receiver.
 	"""
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	from inter_company_transactions.sync import receive_remote_transaction
 	return receive_remote_transaction(payload)
 
@@ -148,6 +162,9 @@ def get_console_dashboard_data():
 	for the interactive visual Inter-Company Console.
 	"""
 	frappe.only_for(["System Manager", "Accounts Manager", "Accounts User"])
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("console", _("Inter-Company Console"))
 	data = {
 		"metrics": {
 			"companies_count": frappe.db.count("Company"),
@@ -271,6 +288,14 @@ def quick_setup_intercompany_pair(
 
 	if main_company == counterparty_company:
 		frappe.throw(_("Main Company and Counterparty Company cannot be the same entity."))
+
+	from inter_company_transactions.plan import (
+		validate_company_link_limit,
+		validate_currency_pair_for_plan,
+	)
+
+	validate_company_link_limit(extra_companies=[main_company, counterparty_company])
+	validate_currency_pair_for_plan(main_company, counterparty_company)
 
 	from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link import (
 		get_or_create_intercompany_clearing_account,

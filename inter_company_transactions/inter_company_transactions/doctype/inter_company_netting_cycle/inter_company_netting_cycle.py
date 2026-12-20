@@ -426,7 +426,15 @@ def _append_allocated_party_rows(je, account, side, total_amount, company_curren
 
 
 class InterCompanyNettingCycle(Document):
+	def before_insert(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("netting", _("Multilateral Netting Cycles"))
+
 	def validate(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("netting", _("Multilateral Netting Cycles"))
 		if not self.participating_companies:
 			frappe.throw(_("Please add at least two participating companies for multilateral netting."))
 
@@ -437,6 +445,9 @@ class InterCompanyNettingCycle(Document):
 		deduplicating mirrored Sales Invoice / Purchase Invoice pairs so liabilities are never double-counted.
 		"""
 		self.check_permission("write")
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("netting", _("Multilateral Netting Cycles"))
 		companies = [row.company for row in self.participating_companies if row.company]
 		if len(companies) < 2:
 			frappe.throw(_("At least two participating companies are required."))
@@ -585,6 +596,9 @@ class InterCompanyNettingCycle(Document):
 		then resolves debtor-creditor settlements minimizing bank transactions.
 		"""
 		self.check_permission("write")
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("netting", _("Multilateral Netting Cycles"))
 		_compute_netting(self)
 
 	def on_submit(self):
@@ -593,6 +607,9 @@ class InterCompanyNettingCycle(Document):
 		Creates the clearing Journal Entries between the net settlement entities
 		and persists child net_settlements rows, settlement_entry links, and status cleanly to DB.
 		"""
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("netting", _("Multilateral Netting Cycles"))
 		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.ict_accounting_builders import (
 			_build_je_row,
 		)
@@ -757,7 +774,7 @@ class InterCompanyNettingCycle(Document):
 					recv_je.insert(ignore_permissions=True)
 					recv_je.submit()
 					settlement.receiver_settlement_entry = recv_je.name
-					if frappe.db.table_exists("Inter Company Document Reference"):
+					if frappe.db.exists("DocType", "Inter Company Document Reference") and frappe.db.table_exists("Inter Company Document Reference"):
 						ref_doc = frappe.get_doc({
 							"doctype": "Inter Company Document Reference",
 							"source_doctype": "Journal Entry",

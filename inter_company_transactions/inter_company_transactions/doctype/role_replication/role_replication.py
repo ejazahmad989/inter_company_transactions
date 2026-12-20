@@ -20,7 +20,15 @@ class RoleReplication(Document):
 		new_role: DF.Data | None
 	# end: auto-generated types
 
+	def before_insert(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("role_replication", _("Role Replication"))
+
 	def validate(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("role_replication", _("Role Replication"))
 		if not self.existing_role:
 			frappe.throw(_("Please select an Existing Role to replicate from."))
 		if not self.new_role:
@@ -35,6 +43,9 @@ class RoleReplication(Document):
 	@frappe.whitelist()
 	def replicate_role(self):
 		frappe.only_for("System Manager")
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("role_replication", _("Role Replication"))
 
 		if not self.existing_role or not self.new_role:
 			return

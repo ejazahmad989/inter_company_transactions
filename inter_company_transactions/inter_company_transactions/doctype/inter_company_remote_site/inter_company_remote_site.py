@@ -8,12 +8,25 @@ from frappe.utils import now_datetime
 
 
 class InterCompanyRemoteSite(Document):
+	def before_insert(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
+
+	def validate(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
+
 	@frappe.whitelist()
 	def test_connection(self):
 		"""
 		Executes connection verification and updates sync status.
 		"""
 		self.check_permission("write")
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 		from inter_company_transactions.sync import diagnose_remote_site_connectivity
 		diag = diagnose_remote_site_connectivity(
 			site_url=self.site_url,

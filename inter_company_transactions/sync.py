@@ -286,6 +286,9 @@ def push_document_to_remote_site(doc, target_company, remote_site):
 	Dispatches transaction payload via REST API to a remote ERPNext instance.
 	Records transaction reference or queues for automated background retry if offline.
 	"""
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	site_url = _validate_remote_url_ssrf(remote_site["site_url"])
 	hmac_secret = _require_hmac_secret(remote_site)
 	endpoint = f"{site_url}/api/method/inter_company_transactions.sync.receive_remote_transaction"
@@ -368,6 +371,9 @@ def push_cancellation_to_remote_site(doc, remote_site):
 	"""Send signed cancellation notification to a configured remote federated ERPNext site."""
 	if not remote_site or not doc:
 		return False
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	site_url = _validate_remote_url_ssrf(remote_site["site_url"])
 	hmac_secret = _require_hmac_secret(remote_site)
 	endpoint = f"{site_url}/api/method/inter_company_transactions.sync.cancel_remote_transaction"
@@ -564,6 +570,9 @@ def receive_remote_transaction(payload: dict | str | bytes | None = None):
 	Inbound REST API endpoint on receiving instance.
 	Validates authentication, ensures idempotency, and creates mirrored transaction.
 	"""
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	raw_data = payload
 	if not raw_data:
 		raw_data = _get_request_raw_data_safe()
@@ -1099,6 +1108,9 @@ def cancel_remote_transaction(payload: dict | str | bytes | None = None):
 	Inbound cancellation endpoint. Cancels mirrored document on remote instance.
 	Requires source_doctype, source_name, and source_company so documents from different companies never collide.
 	"""
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 	raw_data = payload
 	if not raw_data:
 		raw_data = _get_request_raw_data_safe()
@@ -1189,6 +1201,9 @@ def diagnose_remote_site_connectivity(
 	Returns actionable Linux firewall commands (UFW, Firewalld, iptables, AWS SG).
 	"""
 	frappe.only_for("System Manager")
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("remote_sync", _("Federated Remote Multi-Site Sync"))
 
 	if not site_url:
 		frappe.throw(_("Please provide a Site URL to diagnose."))

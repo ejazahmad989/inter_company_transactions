@@ -8,7 +8,15 @@ from frappe.utils import getdate
 
 
 class TransferPricingPolicy(Document):
+	def before_insert(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("transfer_pricing", _("Transfer Pricing Policies"))
+
 	def validate(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("transfer_pricing", _("Transfer Pricing Policies"))
 		if self.from_company == self.to_company:
 			frappe.throw(_("Originating Company and Receiving Company cannot be identical."))
 

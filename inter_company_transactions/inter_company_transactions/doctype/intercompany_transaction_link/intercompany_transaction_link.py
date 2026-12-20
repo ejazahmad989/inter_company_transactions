@@ -170,6 +170,9 @@ class IntercompanyTransactionLink(Document):
 
 	def before_insert(self):
 		self.set_sister_company()
+		from inter_company_transactions.plan import validate_company_link_limit
+
+		validate_company_link_limit(doc=self)
 
 	def before_save(self):
 		self.set_sister_company()
@@ -227,6 +230,15 @@ class IntercompanyTransactionLink(Document):
 
 		if len(linked_companies) != len(set(linked_companies)):
 			frappe.throw(_("Duplicate companies found in Linked Companies"))
+
+		from inter_company_transactions.plan import (
+			validate_company_link_limit,
+			validate_currency_pair_for_plan,
+		)
+
+		validate_company_link_limit(doc=self)
+		for other_company in linked_companies:
+			validate_currency_pair_for_plan(self.main_company, other_company)
 
 	def validate_cross_currency_warehouses(self):
 		"""Clear transit warehouse fields when main and linked company currencies differ."""
@@ -305,11 +317,17 @@ class IntercompanyTransactionLink(Document):
 			"Subcontracting Order": "Purchase Order",
 			"Landed Cost Voucher": "Journal Entry",
 		}
+		from inter_company_transactions.plan import validate_doctype_for_plan
+
 		for row in (self.get("transaction_types") or []):
 			if row.source_type and not row.target_type:
 				row.target_type = default_targets.get(row.source_type, row.source_type)
 			if not row.direction:
 				row.direction = "Both"
+			if row.source_type:
+				validate_doctype_for_plan(row.source_type)
+			if row.target_type:
+				validate_doctype_for_plan(row.target_type)
 
 	@frappe.whitelist()
 	def populate_default_transaction_types(self):
@@ -339,8 +357,13 @@ class IntercompanyTransactionLink(Document):
 			if r.source_type and r.target_type
 		}
 
+		from inter_company_transactions.plan import get_plan_limits
+
+		allowed_doctypes = get_plan_limits().get("allowed_doctypes")
 		count = 0
 		for src, tgt, direction in default_pairs:
+			if allowed_doctypes is not None and (src not in allowed_doctypes or tgt not in allowed_doctypes):
+				continue
 			if (src, tgt) not in existing:
 				self.append(
 					"transaction_types",
@@ -511,12 +534,18 @@ def bulk_create_linked_documents(doc_names: list | str, doctype: str):
 @frappe.whitelist()
 def reconcile_intercompany_accounts():
 	frappe.only_for(["System Manager", "Accounts Manager", "Accounts User"])
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("reconciliation_reports", _("Inter-Company Balance Reconciliation"))
 	return ict_api.reconcile_intercompany_accounts_impl()
 
 
 @frappe.whitelist()
 def get_intercompany_dashboard_data(company: str):
 	frappe.only_for(["System Manager", "Accounts Manager", "Accounts User"])
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("console", _("Inter-Company Console"))
 	return ict_api.get_intercompany_dashboard_data_impl(company)
 
 

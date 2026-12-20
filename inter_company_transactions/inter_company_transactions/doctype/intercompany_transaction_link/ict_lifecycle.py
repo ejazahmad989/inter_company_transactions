@@ -101,9 +101,12 @@ def create_linked_documents(doc, method=None):
 	if not cint(settings.get("enabled", 1)):
 		return
 
-	validate_intercompany_cross_currency_rate(doc)
-
+	from inter_company_transactions.plan import validate_currency_pair_for_plan, validate_doctype_for_plan
+	validate_doctype_for_plan(doc.doctype)
 	target_company_hint = (doc.get("intercompany_target_company") or "").strip()
+	if target_company_hint:
+		validate_currency_pair_for_plan(doc.company, target_company_hint)
+	validate_intercompany_cross_currency_rate(doc)
 
 	if (
 		settings.get("execution_mode") == "Asynchronous (Background Job)"

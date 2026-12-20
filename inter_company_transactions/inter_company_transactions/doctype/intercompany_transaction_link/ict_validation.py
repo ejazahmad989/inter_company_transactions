@@ -442,6 +442,13 @@ def validate_intercompany_document(doc, method=None):
 	if cint(doc.get("is_intercompany")) and doc.get("intercompany_target_company"):
 		if doc.get("intercompany_target_company") == doc.get("company"):
 			frappe.throw(_("Intercompany Target Company cannot be the same as Source Company ({0}).").format(doc.get("company")))
+		from inter_company_transactions.plan import (
+			validate_currency_pair_for_plan,
+			validate_doctype_for_plan,
+		)
+
+		validate_doctype_for_plan(getattr(doc, "doctype", None))
+		validate_currency_pair_for_plan(doc.get("company"), doc.get("intercompany_target_company"))
 		if getattr(doc, "doctype", None) == "Stock Entry":
 			validate_stock_entry_same_currency(doc.get("company"), doc.get("intercompany_target_company"))
 		elif cint(doc.get("docstatus")) == 1:

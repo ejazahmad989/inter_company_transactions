@@ -235,7 +235,15 @@ def _validate_no_duplicate_elimination_run(doc):
 
 
 class InterCompanyEliminationRun(Document):
+	def before_insert(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("elimination", _("Consolidation Elimination Runs"))
+
 	def validate(self):
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("elimination", _("Consolidation Elimination Runs"))
 		if self.from_date and self.to_date and self.from_date > self.to_date:
 			frappe.throw(_("From Date cannot be later than To Date."))
 		_validate_no_duplicate_elimination_run(self)
@@ -249,6 +257,9 @@ class InterCompanyEliminationRun(Document):
 		3. Leaves unrealized inventory margin at 0.0 unless explicitly quantified.
 		"""
 		self.check_permission("write")
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("elimination", _("Consolidation Elimination Runs"))
 		_compute_eliminations(self)
 		frappe.msgprint(_("Calculated elimination entries for consolidation period."), indicator="green")
 
@@ -258,6 +269,9 @@ class InterCompanyEliminationRun(Document):
 		using explicit company defaults and dedicated non-Bank/non-Cash elimination accounts,
 		attaching cost_center on P&L rows and rolling back atomically on failure.
 		"""
+		from inter_company_transactions.plan import require_feature
+
+		require_feature("elimination", _("Consolidation Elimination Runs"))
 		_validate_no_duplicate_elimination_run(self)
 		_compute_eliminations(self)
 		company = self.consolidation_company

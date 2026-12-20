@@ -7,6 +7,9 @@ from frappe.utils import flt, getdate
 
 
 def execute(filters=None):
+	from inter_company_transactions.plan import require_feature
+
+	require_feature("reconciliation_reports", _("Inter-Company Transaction Matrix Report"))
 	filters = frappe._dict(filters or {})
 	columns = get_columns()
 	data = get_data(filters)

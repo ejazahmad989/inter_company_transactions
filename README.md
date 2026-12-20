@@ -106,6 +106,46 @@ Automatically creates, submits, or cancels reciprocal mirror documents in real-t
 
 ---
 
+## Frappe Cloud Marketplace Plans & `site_config.json` Keys
+
+This single open-source repository supports 3 Marketplace tiers enforced strictly on the Python backend (`before_insert`, `validate`, `doc_events`, reports, pages, and `@frappe.whitelist()` endpoints).
+
+| Feature / Limit | Basic (`$49/mo`) | Pro (`$89/mo`) | Enterprise (`$179/mo`) |
+|---|:---:|:---:|:---:|
+| **Linked Companies Limit** | Up to 2 | Up to 10 | Unlimited |
+| **Core Mirroring (Sales/Purchase Order & Invoice)** | Same-currency only | All currencies | All currencies |
+| **All 14 DocTypes (DN/PR, Stock, JE, PE, RFQ, LCV, etc.)** | - | Included | Included |
+| **Multi-Currency Cross-Company Sync** | - | Included | Included |
+| **Transfer Pricing Policies & Rules** | - | Included | Included |
+| **Inter-Company Console & Balance Reconciliation Reports** | - | Included | Included |
+| **Multilateral Netting Cycles** | - | - | Included |
+| **Consolidation Elimination Runs** | - | - | Included |
+| **Federated Remote Multi-Site Sync** | - | - | Included |
+| **Role Replication** | - | - | Included |
+
+### `site_config.json` Plan Configuration
+
+Paste the corresponding JSON block into each Frappe Cloud Marketplace plan's **Site Config**:
+
+**Basic ($49/mo):**
+```json
+{"inter_company_transactions_plan": "Basic"}
+```
+
+**Pro ($89/mo):**
+```json
+{"inter_company_transactions_plan": "Pro"}
+```
+
+**Enterprise ($179/mo):**
+```json
+{"inter_company_transactions_plan": "Enterprise"}
+```
+
+> **Self-Hosted / Local Fallback**: The app also checks the generic `plan` key in `frappe.conf`. If no plan key is configured on a live self-hosted site, it safely defaults to **`Basic`** without throwing errors or blocking installation/migrations (unit test runs default to **`Enterprise`** so existing tests pass unmodified).
+
+---
+
 ## Application Screenshots
 
 ### 1. Chart of Accounts & Intercompany Clearing Setup

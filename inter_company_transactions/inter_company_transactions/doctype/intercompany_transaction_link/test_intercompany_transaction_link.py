@@ -155,15 +155,21 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 
 	def test_multi_currency_rate_factor_safe_fallback(self):
 		"""Verify exchange rate resolver throws cleanly instead of silently returning 1.0 when cross-currency rate is missing"""
+		from unittest.mock import patch
+
 		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link import (
 			get_intercompany_exchange_rate,
 		)
-		with self.assertRaises(Exception) as ctx:
-			get_intercompany_exchange_rate("USD", "PKR", nowdate())
-		self.assertIn("USD", str(ctx.exception))
-		self.assertIn("PKR", str(ctx.exception))
-		# Optional explicit opt-out returns None rather than fabricated 1.0
-		self.assertIsNone(get_intercompany_exchange_rate("USD", "PKR", nowdate(), raise_if_missing=False))
+		with patch(
+			"inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link.lookup_intercompany_exchange_rate",
+			return_value=None,
+		):
+			with self.assertRaises(Exception) as ctx:
+				get_intercompany_exchange_rate("XTS", "XUA", nowdate())
+			self.assertIn("XTS", str(ctx.exception))
+			self.assertIn("XUA", str(ctx.exception))
+			# Optional explicit opt-out returns None rather than fabricated 1.0
+			self.assertIsNone(get_intercompany_exchange_rate("XTS", "XUA", nowdate(), raise_if_missing=False))
 
 	def test_party_target_company_resolution(self):
 		"""Verify party-to-target-company mapping lookup across multiple sister companies"""
@@ -5151,4 +5157,194 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		self.assertEqual(len(seen_filters), 2)
 		for flt_item in seen_filters:
 			self.assertEqual(flt_item.get("date"), ["<=", "2026-10-01"])
+
+	def test_3tier_marketplace_plan_gating(self):
+		"""Verify Basic/Pro/Enterprise server-side plan detection, fallbacks, quotas, DocType/FX gates, and upgrade messages"""
+		from unittest.mock import patch
+
+		from inter_company_transactions import plan as plan_mod
+		from inter_company_transactions.inter_company_transactions.doctype.inter_company_elimination_run.inter_company_elimination_run import (
+			InterCompanyEliminationRun,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.inter_company_netting_cycle.inter_company_netting_cycle import (
+			InterCompanyNettingCycle,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.inter_company_remote_site.inter_company_remote_site import (
+			InterCompanyRemoteSite,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.inter_company_settings.inter_company_settings import (
+			InterCompanySettings,
+			get_console_dashboard_data,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link import (
+			IntercompanyTransactionLink,
+			reconcile_intercompany_accounts,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.role_replication.role_replication import (
+			RoleReplication,
+		)
+		from inter_company_transactions.inter_company_transactions.doctype.transfer_pricing_policy.transfer_pricing_policy import (
+			TransferPricingPolicy,
+		)
+		from inter_company_transactions.inter_company_transactions.page.inter_company_console.inter_company_console import (
+			get_context as console_get_context,
+		)
+		from inter_company_transactions.inter_company_transactions.report.inter_company_balance_reconciliation.inter_company_balance_reconciliation import (
+			execute as recon_execute,
+		)
+		from inter_company_transactions.inter_company_transactions.report.inter_company_transaction_matrix.inter_company_transaction_matrix import (
+			execute as matrix_execute,
+		)
+		from inter_company_transactions.sync import receive_remote_transaction
+
+		orig_conf = dict(frappe.conf) if isinstance(getattr(frappe, "conf", None), dict) else {}
+		orig_local_conf = dict(frappe.local.conf) if isinstance(getattr(getattr(frappe, "local", None), "conf", None), dict) else {}
+		orig_in_test = getattr(frappe, "in_test", False)
+
+		def _set_plan(val, key="inter_company_transactions_plan", in_test_val=True):
+			frappe.conf.pop("inter_company_transactions_plan", None)
+			frappe.conf.pop("plan", None)
+			frappe.local.conf.pop("inter_company_transactions_plan", None)
+			frappe.local.conf.pop("plan", None)
+			if val is not None:
+				frappe.conf[key] = val
+			frappe.in_test = in_test_val
+
+		def _mock_ccy(dt, name, fn=None, **kw):
+			if dt == "Company" and fn == "default_currency":
+				return "USD" if "USD" in str(name) else "PKR"
+			return None
+
+		try:
+			# 1. Normalization & fallback behavior
+			_set_plan(None, in_test_val=True)
+			self.assertEqual(plan_mod.get_active_plan(), "Enterprise")
+			_set_plan(None, in_test_val=False)
+			self.assertEqual(plan_mod.get_active_plan(), "Basic")
+			_set_plan("pro", key="plan", in_test_val=False)
+			self.assertEqual(plan_mod.get_active_plan(), "Pro")
+			_set_plan("ENTERPRISE", in_test_val=False)
+			self.assertEqual(plan_mod.get_active_plan(), "Enterprise")
+			_set_plan("unknown-tier", in_test_val=False)
+			self.assertEqual(plan_mod.get_active_plan(), "Basic")
+
+			# 2. BASIC plan restrictions
+			_set_plan("Basic")
+			self.assertEqual(plan_mod.get_plan_info()["plan"], "Basic")
+
+			with patch.object(frappe.db, "get_value", side_effect=_mock_ccy), patch.object(
+				frappe.db, "exists", return_value=False
+			):
+				# Same-currency core SO/PI on 2 companies allowed
+				plan_mod.validate_doctype_for_plan("Sales Order")
+				plan_mod.validate_doctype_for_plan("Purchase Invoice")
+				plan_mod.validate_currency_pair_for_plan("Co A PKR", "Co B PKR")
+				plan_mod.validate_company_link_limit(
+					doc=frappe._dict({"main_company": "Co A PKR", "linked_companies": [frappe._dict({"company": "Co B PKR"})]})
+				)
+
+				# 3rd linked company blocked -> mentions Pro ($89/mo)
+				with self.assertRaises(frappe.PermissionError) as ctx:
+					plan_mod.validate_company_link_limit(
+						doc=frappe._dict({
+							"main_company": "Co A PKR",
+							"linked_companies": [frappe._dict({"company": "Co B PKR"}), frappe._dict({"company": "Co C PKR"})],
+						})
+					)
+				self.assertIn("Pro ($89/mo)", str(ctx.exception))
+
+				# Multi-currency blocked on Basic
+				with self.assertRaises(frappe.PermissionError) as ctx:
+					plan_mod.validate_currency_pair_for_plan("Co A PKR", "Co B USD")
+				self.assertIn("Pro ($89/mo)", str(ctx.exception))
+
+				# Non-core DocTypes blocked on Basic
+				for non_core in ("Delivery Note", "Stock Entry", "Journal Entry", "Payment Entry"):
+					with self.assertRaises(frappe.PermissionError):
+						plan_mod.validate_doctype_for_plan(non_core)
+
+				# populate_default_transaction_types on Basic only adds core 4 pairs
+				basic_link = IntercompanyTransactionLink({"doctype": "Intercompany Transaction Link", "transaction_types": []})
+				added = basic_link.populate_default_transaction_types()
+				self.assertEqual(added, 4)
+
+			# Basic blocks Transfer Pricing, Console, Reports, Netting, Elimination, Remote Sync, Role Replication
+			for fn in (
+				lambda: TransferPricingPolicy({"doctype": "Transfer Pricing Policy", "from_company": "A", "to_company": "B"}).validate(),
+				lambda: console_get_context(frappe._dict()),
+				lambda: get_console_dashboard_data(),
+				lambda: recon_execute({"company_a": "A", "company_b": "B"}),
+				lambda: matrix_execute({}),
+				lambda: reconcile_intercompany_accounts(),
+				lambda: InterCompanyNettingCycle({"doctype": "Inter Company Netting Cycle"}).validate(),
+				lambda: InterCompanyEliminationRun({"doctype": "Inter Company Elimination Run"}).validate(),
+				lambda: InterCompanyRemoteSite({"doctype": "Inter Company Remote Site"}).validate(),
+				lambda: RoleReplication({"doctype": "Role Replication", "existing_role": "Accounts User", "new_role": "X"}).validate(),
+				lambda: receive_remote_transaction({"source_doctype": "Sales Order"}),
+				lambda: InterCompanySettings({"doctype": "Inter Company Settings", "default_transfer_pricing_rule": "Cost + Markup %"}).validate(),
+			):
+				with self.assertRaises(frappe.PermissionError):
+					fn()
+
+			# 3. PRO plan allows multi-currency, TP, Console, Reports, up to 10 companies; blocks 11th & Enterprise features
+			_set_plan("Pro")
+			with patch.object(frappe.db, "get_value", side_effect=_mock_ccy), patch.object(
+				frappe.db, "exists", return_value=False
+			):
+				plan_mod.validate_currency_pair_for_plan("Co A PKR", "Co B USD")
+				plan_mod.validate_doctype_for_plan("Delivery Note")
+				plan_mod.validate_doctype_for_plan("Journal Entry")
+				TransferPricingPolicy({"doctype": "Transfer Pricing Policy", "from_company": "A", "to_company": "B"}).validate()
+				ctx_obj = frappe._dict()
+				console_get_context(ctx_obj)
+				self.assertEqual(ctx_obj.no_cache, 1)
+
+				# 10 companies allowed, 11th blocked -> mentions Enterprise ($179/mo)
+				plan_mod.validate_company_link_limit(
+					doc=frappe._dict({
+						"main_company": "Co 1",
+						"linked_companies": [frappe._dict({"company": f"Co {i}"}) for i in range(2, 11)],
+					})
+				)
+				with self.assertRaises(frappe.PermissionError) as ctx:
+					plan_mod.validate_company_link_limit(
+						doc=frappe._dict({
+							"main_company": "Co 1",
+							"linked_companies": [frappe._dict({"company": f"Co {i}"}) for i in range(2, 12)],
+						})
+					)
+				self.assertIn("Enterprise ($179/mo)", str(ctx.exception))
+
+			for fn in (
+				lambda: InterCompanyNettingCycle({"doctype": "Inter Company Netting Cycle"}).validate(),
+				lambda: InterCompanyEliminationRun({"doctype": "Inter Company Elimination Run"}).validate(),
+				lambda: InterCompanyRemoteSite({"doctype": "Inter Company Remote Site"}).validate(),
+				lambda: RoleReplication({"doctype": "Role Replication", "existing_role": "Accounts User", "new_role": "X"}).validate(),
+				lambda: InterCompanySettings({"doctype": "Inter Company Settings", "deployment_mode": "Remote Federated Multi-Site"}).validate(),
+			):
+				with self.assertRaises(frappe.PermissionError) as ctx:
+					fn()
+				self.assertIn("Enterprise ($179/mo)", str(ctx.exception))
+
+			# 4. ENTERPRISE plan unlocks unlimited companies & all features
+			_set_plan("Enterprise")
+			with patch.object(frappe.db, "exists", return_value=False):
+				plan_mod.validate_company_link_limit(
+					doc=frappe._dict({
+						"main_company": "Co 1",
+						"linked_companies": [frappe._dict({"company": f"Co {i}"}) for i in range(2, 15)],
+					})
+				)
+			plan_mod.enforce_netting_cycle(frappe._dict())
+			plan_mod.enforce_elimination_run(frappe._dict())
+			plan_mod.enforce_remote_site(frappe._dict())
+			plan_mod.enforce_role_replication(frappe._dict())
+			plan_mod.enforce_settings(frappe._dict({"deployment_mode": "Remote Federated Multi-Site"}))
+		finally:
+			frappe.conf.clear()
+			frappe.conf.update(orig_conf)
+			frappe.local.conf.clear()
+			frappe.local.conf.update(orig_local_conf)
+			frappe.in_test = orig_in_test
+
 

@@ -103,6 +103,11 @@ def calculate_transfer_rate(
 	tx_date = getdate(transaction_date or nowdate())
 	val_rate_fn = _facade_fn("_get_item_valuation_rate", _get_item_valuation_rate)
 
+	from inter_company_transactions.plan import has_feature
+
+	if not has_feature("transfer_pricing"):
+		return flt(rate)
+
 	if target_company and hasattr(frappe, "db") and frappe.db and frappe.db.exists("DocType", "Transfer Pricing Policy"):
 		try:
 			active_field = "is_active" if frappe.db.has_column("Transfer Pricing Policy", "is_active") else "enabled"
