@@ -5291,7 +5291,9 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 						plan_mod.validate_doctype_for_plan(non_core)
 
 				# populate_default_transaction_types on Basic only adds core 4 pairs
-				basic_link = IntercompanyTransactionLink({"doctype": "Intercompany Transaction Link", "transaction_types": []})
+				basic_link = IntercompanyTransactionLink(
+					{"doctype": "Intercompany Transaction Link", "transaction_types": [], "__islocal": 1}
+				)
 				basic_link.flags.ignore_permissions = True
 				added = basic_link.populate_default_transaction_types()
 				self.assertEqual(added, 4)

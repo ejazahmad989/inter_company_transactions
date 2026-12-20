@@ -376,7 +376,7 @@ class IntercompanyTransactionLink(Document):
 				existing.add((src, tgt))
 				count += 1
 
-		if not self.is_new() and count > 0:
+		if not self.is_new() and self.get("name") and count > 0:
 			self.save(ignore_permissions=True)
 
 		return count
@@ -424,7 +424,7 @@ class IntercompanyTransactionLink(Document):
 			else:
 				linked_count += 1
 
-		if not self.is_new() and created_count > 0:
+		if not self.is_new() and self.get("name") and created_count > 0:
 			self.save(ignore_permissions=True)
 
 		return {
