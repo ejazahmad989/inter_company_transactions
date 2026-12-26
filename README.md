@@ -123,26 +123,16 @@ This single open-source repository supports 3 Marketplace tiers enforced strictl
 | **Federated Remote Multi-Site Sync** | - | - | Included |
 | **Role Replication** | - | - | Included |
 
-### `site_config.json` Plan Configuration
+### Plan Activation (`Basic`, `Pro`, `Enterprise`)
 
-Paste the corresponding JSON block into each Frappe Cloud Marketplace plan's **Site Config**:
+- **Basic (`$49/mo`):** Works immediately upon installation with no license key required.
+- **Pro (`$89/mo`) & Enterprise (`$179/mo`):**
+  1. After subscribing on Frappe Cloud Marketplace (or purchasing directly), send your ERPNext site URL to receive your activation key (`ICT-PRO-...` or `ICT-ENT-...`).
+  2. Open **Inter Company Settings** in Desk, paste your key into **License Key**, and save.
+  3. Click **Actions → Verify / Refresh License** to activate immediately.
+  4. Your site automatically refreshes its signed Ed25519 license token daily via `https://ict.ayperp.net` (with a 7-day offline grace period if the license server is temporarily unreachable).
 
-**Basic ($49/mo):**
-```json
-{"inter_company_transactions_plan": "Basic"}
-```
-
-**Pro ($89/mo):**
-```json
-{"inter_company_transactions_plan": "Pro"}
-```
-
-**Enterprise ($179/mo):**
-```json
-{"inter_company_transactions_plan": "Enterprise"}
-```
-
-> **Self-Hosted / Local Fallback**: The app also checks the generic `plan` key in `frappe.conf`. If no plan key is configured on a live self-hosted site, it safely defaults to **`Basic`** without throwing errors or blocking installation/migrations (unit test runs default to **`Enterprise`** so existing tests pass unmodified).
+> **Note:** Unit test environments (`frappe.in_test` / `frappe.flags.in_test`) default to **`Enterprise`** so automated tests run without needing a live license key. On live sites, once `DEFAULT_LICENSE_PUBLIC_KEY` is configured, plan tiers are verified strictly via Ed25519-signed tokens and `site_config.json` plan overrides are ignored.
 
 ---
 

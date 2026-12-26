@@ -112,20 +112,36 @@
 			});
 		}
 
-		// Lock item amounts/quantities while keeping local Warehouse & Cost Center editable
-		if (frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.grid) {
-			const itemGrid = frm.fields_dict.items.grid;
-			const lockedItemCols = ['item_code', 'qty', 'uom', 'rate', 'basic_rate', 'amount', 'basic_amount', 'conversion_factor'];
-			lockedItemCols.forEach(function(col) {
-				if (typeof itemGrid.update_docfield_property === 'function') {
-					itemGrid.update_docfield_property(col, 'read_only', 1);
+		const lockGridCols = function(grid, cols) {
+			if (!grid || typeof grid.update_docfield_property !== 'function') return;
+			const metaFields = (grid.meta && Array.isArray(grid.meta.fields)) ? grid.meta.fields : null;
+			const hasField = function(col) {
+				if (grid.fields_map && Object.prototype.hasOwnProperty.call(grid.fields_map, col)) {
+					return true;
+				}
+				if (grid.docfields && Array.isArray(grid.docfields)) {
+					if (grid.docfields.some(df => df && df.fieldname === col)) return true;
+				}
+				if (metaFields) {
+					return metaFields.some(df => df && df.fieldname === col);
+				}
+				return false;
+			};
+			cols.forEach(function(col) {
+				if (hasField(col)) {
+					grid.update_docfield_property(col, 'read_only', 1);
 				}
 			});
+		};
+
+		// Lock item amounts/quantities while keeping local Warehouse & Cost Center editable
+		if (frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.grid) {
+			const lockedItemCols = ['item_code', 'qty', 'uom', 'rate', 'basic_rate', 'amount', 'basic_amount', 'conversion_factor'];
+			lockGridCols(frm.fields_dict.items.grid, lockedItemCols);
 		}
 
 		// Lock JE financial currency/exchange/amount columns while keeping Expense/Cost Center editable
 		if (frm.doc.doctype === 'Journal Entry' && frm.fields_dict && frm.fields_dict.accounts && frm.fields_dict.accounts.grid) {
-			const accGrid = frm.fields_dict.accounts.grid;
 			const lockedAccCols = [
 				'account_currency',
 				'exchange_rate',
@@ -137,11 +153,7 @@
 				'party',
 				'intercompany_target_company'
 			];
-			lockedAccCols.forEach(function(col) {
-				if (typeof accGrid.update_docfield_property === 'function') {
-					accGrid.update_docfield_property(col, 'read_only', 1);
-				}
-			});
+			lockGridCols(frm.fields_dict.accounts.grid, lockedAccCols);
 		}
 	}
 
