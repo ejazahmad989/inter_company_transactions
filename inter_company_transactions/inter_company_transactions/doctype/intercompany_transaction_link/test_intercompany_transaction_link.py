@@ -5243,17 +5243,18 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			return None
 
 		try:
-			# 1. Normalization & fallback behavior
-			_set_plan(None, in_test_val=True)
-			self.assertEqual(plan_mod.get_active_plan(), "Enterprise")
-			_set_plan(None, in_test_val=False)
-			self.assertEqual(plan_mod.get_active_plan(), "Basic")
-			_set_plan("pro", key="plan", in_test_val=False)
-			self.assertEqual(plan_mod.get_active_plan(), "Pro")
-			_set_plan("ENTERPRISE", in_test_val=False)
-			self.assertEqual(plan_mod.get_active_plan(), "Enterprise")
-			_set_plan("unknown-tier", in_test_val=False)
-			self.assertEqual(plan_mod.get_active_plan(), "Basic")
+			# 1. Normalization & fallback behavior (without license public key enforced)
+			with patch.object(plan_mod, "DEFAULT_LICENSE_PUBLIC_KEY", ""):
+				_set_plan(None, in_test_val=True)
+				self.assertEqual(plan_mod.get_active_plan(), "Enterprise")
+				_set_plan(None, in_test_val=False)
+				self.assertEqual(plan_mod.get_active_plan(), "Basic")
+				_set_plan("pro", key="plan", in_test_val=False)
+				self.assertEqual(plan_mod.get_active_plan(), "Pro")
+				_set_plan("ENTERPRISE", in_test_val=False)
+				self.assertEqual(plan_mod.get_active_plan(), "Enterprise")
+				_set_plan("unknown-tier", in_test_val=False)
+				self.assertEqual(plan_mod.get_active_plan(), "Basic")
 
 			# 2. BASIC plan restrictions
 			_set_plan("Basic")
@@ -5384,6 +5385,7 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		import base64
 		import json
 		import time
+		from unittest.mock import patch
 
 		from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 		from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat

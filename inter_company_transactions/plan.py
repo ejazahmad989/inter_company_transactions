@@ -31,7 +31,7 @@ from frappe import _
 # While DEFAULT_LICENSE_PUBLIC_KEY is empty (and ict_license_public_key is unset in site_config),
 # live sites keep the backward-compatible site_config fallback (defaulting to "Basic").
 # Once set, live sites strictly enforce Ed25519-signed tokens and ignore site_config plan overrides.
-DEFAULT_LICENSE_PUBLIC_KEY = ""
+DEFAULT_LICENSE_PUBLIC_KEY = "yPMfPSKiw+f8zrGTfS1JcznAR+NB0M1ZURp4K+sBjcI="
 DEFAULT_LICENSE_SERVER_URL = ""
 _LICENSE_ISSUER = "ict_plans"
 _LICENSE_CACHE_KEY = "ict_verified_license_plan"
