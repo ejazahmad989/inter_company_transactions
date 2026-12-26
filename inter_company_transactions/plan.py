@@ -31,7 +31,7 @@ from frappe import _
 # While DEFAULT_LICENSE_PUBLIC_KEY is empty (and ict_license_public_key is unset in site_config),
 # live sites keep the backward-compatible site_config fallback (defaulting to "Basic").
 # Once set, live sites strictly enforce Ed25519-signed tokens and ignore site_config plan overrides.
-DEFAULT_LICENSE_PUBLIC_KEY = "yPMfPSKiw+f8zrGTfS1JcznAR+NB0M1ZURp4K+sBjcI="
+DEFAULT_LICENSE_PUBLIC_KEY = "OWW2WkZ+Xn5Ta18UKXbJIAMbQrNmZRLA21LKQobLAtc="
 DEFAULT_LICENSE_SERVER_URL = "https://ict.ayperp.net"
 _LICENSE_ISSUER = "ict_plans"
 _LICENSE_CACHE_KEY = "ict_verified_license_plan"
@@ -203,19 +203,28 @@ def get_license_public_key():
 
 
 def get_license_server_url(settings_doc=None):
-	"""Return configured ict_plans license server URL."""
+	"""Return configured ict_plans license server URL (auto-adds https:// for bare domains)."""
+	candidates = []
 	if settings_doc is not None:
 		val = getattr(settings_doc, "license_server_url", None) or (
 			settings_doc.get("license_server_url") if hasattr(settings_doc, "get") else None
 		)
 		if val and str(val).strip():
-			return _normalize_site_origin(str(val).strip())
+			candidates.append(str(val).strip())
 	conf = getattr(frappe, "conf", None)
 	if conf and hasattr(conf, "get"):
 		val = conf.get("ict_license_server_url")
 		if val and str(val).strip():
-			return _normalize_site_origin(str(val).strip())
-	return _normalize_site_origin(DEFAULT_LICENSE_SERVER_URL)
+			candidates.append(str(val).strip())
+	if DEFAULT_LICENSE_SERVER_URL and DEFAULT_LICENSE_SERVER_URL.strip():
+		candidates.append(DEFAULT_LICENSE_SERVER_URL.strip())
+
+	for raw in candidates:
+		candidate = raw if "://" in raw else f"https://{raw}"
+		origin = _normalize_site_origin(candidate)
+		if origin:
+			return origin
+	return ""
 
 
 def _validate_license_server_url(raw_url):
