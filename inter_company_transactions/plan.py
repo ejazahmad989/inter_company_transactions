@@ -32,7 +32,7 @@ from frappe import _
 # live sites keep the backward-compatible site_config fallback (defaulting to "Basic").
 # Once set, live sites strictly enforce Ed25519-signed tokens and ignore site_config plan overrides.
 DEFAULT_LICENSE_PUBLIC_KEY = "yPMfPSKiw+f8zrGTfS1JcznAR+NB0M1ZURp4K+sBjcI="
-DEFAULT_LICENSE_SERVER_URL = ""
+DEFAULT_LICENSE_SERVER_URL = "https://ict.ayperp.net"
 _LICENSE_ISSUER = "ict_plans"
 _LICENSE_CACHE_KEY = "ict_verified_license_plan"
 
