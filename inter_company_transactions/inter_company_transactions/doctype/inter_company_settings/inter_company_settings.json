@@ -18,7 +18,21 @@
     "markup_percentage",
     "section_break_reconciliation",
     "tolerance_amount",
-    "notify_on_sync_failure"
+    "notify_on_sync_failure",
+    "section_break_enterprise",
+    "deployment_mode",
+    "enable_netting_engine",
+    "enable_elimination_engine",
+    "enable_dispute_workflow",
+    "remote_sites",
+    "section_break_license",
+    "license_server_url",
+    "license_key",
+    "license_plan",
+    "license_status",
+    "license_expires_on",
+    "license_last_checked",
+    "license_token"
   ],
   "fields": [
     {
@@ -156,6 +170,56 @@
       "fieldtype": "Table",
       "label": "Federated Remote ERPNext Sites",
       "options": "Inter Company Remote Site"
+    },
+    {
+      "fieldname": "section_break_license",
+      "fieldtype": "Section Break",
+      "label": "License & Plan Activation",
+      "description": "Activate Pro or Enterprise features with a license key from your ict_plans license server."
+    },
+    {
+      "fieldname": "license_server_url",
+      "fieldtype": "Data",
+      "label": "License Server URL",
+      "description": "HTTPS endpoint of the license server (e.g. https://license.yourdomain.com). Leave blank to use the built-in default URL."
+    },
+    {
+      "fieldname": "license_key",
+      "fieldtype": "Password",
+      "label": "License Key",
+      "description": "Enter your ICT-PRO-... or ICT-ENT-... license key, save, and click Actions → Verify / Refresh License."
+    },
+    {
+      "default": "Basic",
+      "fieldname": "license_plan",
+      "fieldtype": "Data",
+      "label": "Active License Plan",
+      "read_only": 1
+    },
+    {
+      "fieldname": "license_status",
+      "fieldtype": "Data",
+      "label": "License Status",
+      "read_only": 1
+    },
+    {
+      "fieldname": "license_expires_on",
+      "fieldtype": "Date",
+      "label": "License Expires On",
+      "read_only": 1
+    },
+    {
+      "fieldname": "license_last_checked",
+      "fieldtype": "Datetime",
+      "label": "License Last Checked",
+      "read_only": 1
+    },
+    {
+      "fieldname": "license_token",
+      "fieldtype": "Small Text",
+      "hidden": 1,
+      "label": "Signed License Token",
+      "read_only": 1
     }
   ],
   "issingle": 1,

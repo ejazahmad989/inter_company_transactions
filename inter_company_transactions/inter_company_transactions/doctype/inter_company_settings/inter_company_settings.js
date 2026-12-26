@@ -8,6 +8,41 @@ frappe.ui.form.on('Inter Company Settings', {
 			frappe.set_route('inter-company-console');
 		}, __('Actions'));
 
+		// Verify / Refresh License against ict_plans server
+		frm.add_custom_button(__('Verify / Refresh License'), function() {
+			const callRefresh = () => {
+				frappe.call({
+					method: 'inter_company_transactions.plan.refresh_license',
+					freeze: true,
+					freeze_message: __('Verifying license with license server...'),
+					callback: function(r) {
+						if (r.message) {
+							const info = r.message;
+							const esc = frappe.utils.escape_html;
+							frappe.msgprint({
+								title: __('License Verification'),
+								indicator: info.valid ? 'green' : 'orange',
+								message: `
+									<div style="font-size: 13px;">
+										<p><b>${__('Plan')}:</b> ${esc(info.plan || 'Basic')}</p>
+										<p><b>${__('Status')}:</b> ${esc(info.status || 'Unknown')}</p>
+										${info.expires_on ? `<p><b>${__('Expires On')}:</b> ${esc(info.expires_on)}</p>` : ''}
+										${info.message ? `<p>${esc(info.message)}</p>` : ''}
+									</div>
+								`
+							});
+							frm.reload_doc();
+						}
+					}
+				});
+			};
+			if (frm.is_dirty()) {
+				frm.save().then(callRefresh);
+			} else {
+				callRefresh();
+			}
+		}, __('Actions'));
+
 		// Run Health Check
 		frm.add_custom_button(__('Run Health Audit'), function() {
 			frappe.call({

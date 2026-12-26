@@ -5379,4 +5379,112 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			if getattr(frappe, "flags", None) is not None:
 				frappe.flags.in_test = orig_flags_in_test
 
+	def test_license_token_verification_and_ssrf_guards(self):
+		"""Verify Ed25519 signed token validation, grace period, live site_config override blocking, and SSRF protection."""
+		import base64
+		import json
+		import time
 
+		from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+		from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+		from inter_company_transactions import plan as plan_mod
+
+		priv = Ed25519PrivateKey.generate()
+		pub_b64 = base64.b64encode(
+			priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+		).decode("ascii")
+
+		def _b64u(raw_bytes):
+			return base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+
+		def _sign(payload):
+			p_b64 = _b64u(json.dumps(payload).encode("utf-8"))
+			sig = priv.sign(p_b64.encode("ascii"))
+			return f"{p_b64}.{_b64u(sig)}"
+
+		now = int(time.time())
+		valid_token = _sign({
+			"v": 1,
+			"iss": "ict_plans",
+			"site": "https://buyer.frappe.cloud",
+			"plan": "Pro",
+			"status": "Active",
+			"iat": now - 60,
+			"exp": now + 3600,
+			"grace_until": now + 7200,
+		})
+
+		# Valid token accepted for matching site (normalized origin)
+		parsed = plan_mod.verify_license_token(
+			valid_token,
+			public_key_raw=pub_b64,
+			expected_site="https://BUYER.frappe.cloud/desk",
+			now_ts=now,
+		)
+		self.assertIsNotNone(parsed)
+		self.assertEqual(parsed["plan"], "Pro")
+
+		# Grace period keeps license active after exp until grace_until
+		grace_ok = plan_mod.verify_license_token(
+			valid_token, public_key_raw=pub_b64, expected_site="https://buyer.frappe.cloud", now_ts=now + 5000
+		)
+		self.assertIsNotNone(grace_ok)
+		self.assertIsNone(
+			plan_mod.verify_license_token(
+				valid_token, public_key_raw=pub_b64, expected_site="https://buyer.frappe.cloud", now_ts=now + 9000
+			)
+		)
+
+		# Wrong site or empty expected site rejected
+		self.assertIsNone(
+			plan_mod.verify_license_token(valid_token, public_key_raw=pub_b64, expected_site="https://other.frappe.cloud", now_ts=now)
+		)
+		self.assertIsNone(
+			plan_mod.verify_license_token(valid_token, public_key_raw=pub_b64, expected_site="", now_ts=now)
+		)
+
+		# Tampered payload rejected
+		_, sig_part = valid_token.split(".")
+		tampered_p = _b64u(json.dumps({
+			"v": 1,
+			"iss": "ict_plans",
+			"site": "https://buyer.frappe.cloud",
+			"plan": "Enterprise",
+			"status": "Active",
+			"iat": now - 60,
+			"exp": now + 3600,
+			"grace_until": now + 7200,
+		}).encode("utf-8"))
+		self.assertIsNone(
+			plan_mod.verify_license_token(f"{tampered_p}.{sig_part}", public_key_raw=pub_b64, expected_site="https://buyer.frappe.cloud", now_ts=now)
+		)
+
+		# Live mode with public key ignores site_config override and enforces signed token
+		orig_conf = dict(frappe.conf) if isinstance(getattr(frappe, "conf", None), dict) else {}
+		orig_in_test = getattr(frappe, "in_test", False)
+		orig_flags_in_test = getattr(frappe.flags, "in_test", False) if getattr(frappe, "flags", None) is not None else False
+		try:
+			frappe.in_test = False
+			if getattr(frappe, "flags", None) is not None:
+				frappe.flags.in_test = False
+			frappe.conf["ict_license_public_key"] = pub_b64
+			frappe.conf["inter_company_transactions_plan"] = "Enterprise"
+			with patch.object(plan_mod, "_read_stored_license_token", return_value=None):
+				self.assertEqual(plan_mod.get_active_plan(), "Basic")
+			with patch.object(plan_mod, "_read_stored_license_token", return_value=valid_token), patch.object(
+				plan_mod, "_get_current_site_origin", return_value="https://buyer.frappe.cloud"
+			):
+				self.assertEqual(plan_mod.get_active_plan(), "Pro")
+
+			# SSRF guard blocks http:// and loopback addresses
+			frappe.conf.pop("ict_allow_insecure_license_url", None)
+			for bad_url in ("http://license.example.com", "https://localhost:4100", "https://127.0.0.1:4100", "https://169.254.169.254"):
+				with self.assertRaises(frappe.ValidationError):
+					plan_mod._validate_license_server_url(bad_url)
+		finally:
+			frappe.conf.clear()
+			frappe.conf.update(orig_conf)
+			frappe.in_test = orig_in_test
+			if getattr(frappe, "flags", None) is not None:
+				frappe.flags.in_test = orig_flags_in_test

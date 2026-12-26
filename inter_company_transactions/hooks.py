@@ -47,6 +47,9 @@ notification_config = "inter_company_transactions.notifications.get_notification
 scheduler_events = {
     "hourly": [
         "inter_company_transactions.inter_company_transactions.doctype.inter_company_error_log.inter_company_error_log.auto_retry_pending_errors"
+    ],
+    "daily": [
+        "inter_company_transactions.plan.scheduled_license_refresh"
     ]
 }
 

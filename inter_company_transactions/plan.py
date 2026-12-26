@@ -15,8 +15,26 @@ If no plan key is configured:
     - Live self-hosted sites default safely to "Basic" without throwing errors.
 """
 
+import base64
+import ipaddress
+import json
+import socket
+import time
+from urllib.parse import urlparse
+
 import frappe
 from frappe import _
+
+# Configure these two values after running `npm run keygen` inside your private `ict_plans` repo:
+# - DEFAULT_LICENSE_PUBLIC_KEY: the base64 raw 32-byte Ed25519 public key (safe to commit in this repo).
+# - DEFAULT_LICENSE_SERVER_URL: your HTTPS license server origin (e.g. "https://license.yourdomain.com").
+# While DEFAULT_LICENSE_PUBLIC_KEY is empty (and ict_license_public_key is unset in site_config),
+# live sites keep the backward-compatible site_config fallback (defaulting to "Basic").
+# Once set, live sites strictly enforce Ed25519-signed tokens and ignore site_config plan overrides.
+DEFAULT_LICENSE_PUBLIC_KEY = ""
+DEFAULT_LICENSE_SERVER_URL = ""
+_LICENSE_ISSUER = "ict_plans"
+_LICENSE_CACHE_KEY = "ict_verified_license_plan"
 
 PLAN_BASIC = "Basic"
 PLAN_PRO = "Pro"
@@ -146,12 +164,195 @@ def normalize_plan_name(raw_plan):
 	return PLAN_BASIC
 
 
+def _b64url_decode(segment):
+	padded = segment + "=" * ((4 - len(segment) % 4) % 4)
+	return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _normalize_site_origin(raw_url):
+	if not raw_url or not isinstance(raw_url, str):
+		return ""
+	parsed = urlparse(raw_url.strip())
+	if parsed.scheme not in ("http", "https") or not parsed.netloc:
+		return ""
+	if parsed.username or parsed.password:
+		return ""
+	return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _get_current_site_origin():
+	try:
+		if hasattr(frappe, "utils") and callable(getattr(frappe.utils, "get_url", None)):
+			return _normalize_site_origin(frappe.utils.get_url())
+	except Exception:
+		pass
+	site = getattr(getattr(frappe, "local", None), "site", None)
+	if site and isinstance(site, str):
+		return _normalize_site_origin(f"https://{site}")
+	return ""
+
+
+def get_license_public_key():
+	"""Return configured Ed25519 public key (base64 raw 32 bytes or PEM)."""
+	conf = getattr(frappe, "conf", None)
+	if conf and hasattr(conf, "get"):
+		val = conf.get("ict_license_public_key")
+		if val and str(val).strip():
+			return str(val).strip()
+	return DEFAULT_LICENSE_PUBLIC_KEY.strip()
+
+
+def get_license_server_url(settings_doc=None):
+	"""Return configured ict_plans license server URL."""
+	if settings_doc is not None:
+		val = getattr(settings_doc, "license_server_url", None) or (
+			settings_doc.get("license_server_url") if hasattr(settings_doc, "get") else None
+		)
+		if val and str(val).strip():
+			return _normalize_site_origin(str(val).strip())
+	conf = getattr(frappe, "conf", None)
+	if conf and hasattr(conf, "get"):
+		val = conf.get("ict_license_server_url")
+		if val and str(val).strip():
+			return _normalize_site_origin(str(val).strip())
+	return _normalize_site_origin(DEFAULT_LICENSE_SERVER_URL)
+
+
+def _validate_license_server_url(raw_url):
+	"""Validate license server URL against SSRF (https required, blocks loopback/private/metadata IPs)."""
+	origin = _normalize_site_origin(raw_url)
+	if not origin:
+		frappe.throw(_("Invalid License Server URL. Please use a valid https:// domain."))
+	parsed = urlparse(origin)
+	allow_insecure = False
+	conf = getattr(frappe, "conf", None)
+	if conf and hasattr(conf, "get"):
+		allow_insecure = bool(conf.get("ict_allow_insecure_license_url"))
+	if parsed.scheme != "https" and not allow_insecure:
+		frappe.throw(_("License Server URL must use HTTPS."))
+	host = (parsed.hostname or "").strip().lower()
+	if not host:
+		frappe.throw(_("License Server URL is missing a hostname."))
+	if not allow_insecure:
+		if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+			frappe.throw(_("License Server URL cannot point to a local address."))
+		try:
+			infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+		except OSError:
+			return origin
+		for info in infos:
+			ip_str = info[4][0]
+			ip_obj = ipaddress.ip_address(ip_str)
+			if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+				frappe.throw(_("License Server URL cannot resolve to a private or internal IP address."))
+	return origin
+
+
+def _load_ed25519_public_key(raw_key):
+	from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+	from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+	cleaned = str(raw_key or "").strip().replace("\\n", "\n")
+	if not cleaned:
+		return None
+	if "BEGIN PUBLIC KEY" in cleaned:
+		key = load_pem_public_key(cleaned.encode("utf-8"))
+		if not isinstance(key, Ed25519PublicKey):
+			return None
+		return key
+	raw_bytes = base64.b64decode(cleaned)
+	if len(raw_bytes) != 32:
+		return None
+	return Ed25519PublicKey.from_public_bytes(raw_bytes)
+
+
+def verify_license_token(token, public_key_raw=None, expected_site=None, now_ts=None):
+	"""Verify an Ed25519-signed license token issued by ict_plans. Returns payload dict or None."""
+	if not token or not isinstance(token, str):
+		return None
+	pub_raw = public_key_raw if public_key_raw is not None else get_license_public_key()
+	if not pub_raw:
+		return None
+	parts = token.strip().split(".")
+	if len(parts) != 2 or not parts[0] or not parts[1]:
+		return None
+	payload_b64, sig_b64 = parts
+	try:
+		pub = _load_ed25519_public_key(pub_raw)
+		if pub is None:
+			return None
+		sig = _b64url_decode(sig_b64)
+		if len(sig) != 64:
+			return None
+		pub.verify(sig, payload_b64.encode("ascii"))
+		payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+	except Exception:
+		return None
+	if not isinstance(payload, dict):
+		return None
+	if payload.get("iss") != _LICENSE_ISSUER or payload.get("status") != "Active":
+		return None
+	plan = normalize_plan_name(payload.get("plan"))
+	if not plan:
+		return None
+	now = int(now_ts if now_ts is not None else time.time())
+	grace_until = int(payload.get("grace_until") or payload.get("exp") or 0)
+	if not grace_until or now > grace_until:
+		return None
+	site_check = _normalize_site_origin(expected_site if expected_site is not None else _get_current_site_origin())
+	token_site = _normalize_site_origin(payload.get("site") or "")
+	if not token_site or not site_check or token_site != site_check:
+		return None
+	payload["plan"] = plan
+	return payload
+
+
+def _clear_license_cache():
+	if callable(getattr(frappe, "cache", None)):
+		try:
+			frappe.cache().delete_value(_LICENSE_CACHE_KEY)
+		except Exception:
+			pass
+
+
+def _read_stored_license_token():
+	"""Read signed license token from Inter Company Settings safely."""
+	if not (hasattr(frappe, "db") and frappe.db):
+		return None
+	try:
+		if not frappe.db.exists("DocType", "Inter Company Settings"):
+			return None
+		return frappe.db.get_single_value("Inter Company Settings", "license_token")
+	except Exception:
+		return None
+
+
+def _get_verified_plan_from_license():
+	pub_key = get_license_public_key()
+	if not pub_key:
+		return None
+	token = _read_stored_license_token()
+	if not token:
+		return None
+	payload = verify_license_token(token, public_key_raw=pub_key)
+	return payload["plan"] if payload else None
+
+
 def get_active_plan():
 	"""Return normalized active plan: 'Basic', 'Pro', or 'Enterprise'."""
+	if _is_test_runtime():
+		raw_plan = _read_raw_plan_from_conf()
+		return normalize_plan_name(raw_plan) if raw_plan else PLAN_ENTERPRISE
+
+	pub_key = get_license_public_key()
+	if pub_key:
+		verified_plan = _get_verified_plan_from_license()
+		return verified_plan or PLAN_BASIC
+
 	raw_plan = _read_raw_plan_from_conf()
 	if raw_plan:
 		return normalize_plan_name(raw_plan)
-	return PLAN_ENTERPRISE if _is_test_runtime() else PLAN_BASIC
+	return PLAN_BASIC
 
 
 def get_plan_limits(plan=None):
@@ -364,6 +565,110 @@ def enforce_transaction_link(doc, method=None):
 			validate_doctype_for_plan(tgt)
 
 
+def _perform_license_refresh():
+	settings = frappe.get_single("Inter Company Settings")
+	license_key = settings.get_password("license_key", raise_exception=False)
+	if not license_key:
+		frappe.throw(_("Please enter and save a License Key before verifying."))
+
+	server_url = get_license_server_url(settings)
+	if not server_url:
+		frappe.throw(_("Please configure the License Server URL (or default server URL in plan.py)."))
+	origin = _validate_license_server_url(server_url)
+	site_origin = _get_current_site_origin()
+	if not site_origin:
+		frappe.throw(_("Could not determine the current site URL for license activation."))
+
+	import requests
+
+	try:
+		resp = requests.post(
+			f"{origin}/api/license/verify",
+			json={"license_key": license_key.strip(), "site_url": site_origin},
+			timeout=10,
+			allow_redirects=False,
+			headers={"Accept": "application/json"},
+		)
+	except requests.RequestException as exc:
+		err_msg = str(exc)
+		frappe.throw(_("Could not reach the license server: {0}").format(err_msg))
+
+	try:
+		data = resp.json()
+	except Exception:
+		data = {}
+
+	now_dt = frappe.utils.now_datetime() if hasattr(frappe, "utils") else None
+	if resp.status_code != 200 or not data.get("valid") or not data.get("token"):
+		status_label = str(data.get("status") or "Invalid")
+		reason = str(data.get("error") or _("License verification failed."))
+		settings.db_set("license_status", status_label, update_modified=False)
+		if now_dt:
+			settings.db_set("license_last_checked", now_dt, update_modified=False)
+		if resp.status_code in (403, 404):
+			settings.db_set("license_token", "", update_modified=False)
+			settings.db_set("license_plan", PLAN_BASIC, update_modified=False)
+		_clear_license_cache()
+		return {
+			"valid": False,
+			"plan": get_active_plan(),
+			"status": status_label,
+			"message": reason,
+		}
+
+	token = str(data["token"])
+	pub_key = get_license_public_key()
+	if pub_key:
+		payload = verify_license_token(token, public_key_raw=pub_key, expected_site=site_origin)
+		if not payload:
+			frappe.throw(_("License server returned a token that failed signature verification."))
+		verified_plan = payload["plan"]
+	else:
+		verified_plan = normalize_plan_name(data.get("plan")) or PLAN_BASIC
+
+	expires_at = str(data.get("expires_at") or "")[:10]
+	settings.db_set("license_token", token, update_modified=False)
+	settings.db_set("license_plan", verified_plan, update_modified=False)
+	settings.db_set("license_status", "Active", update_modified=False)
+	if expires_at:
+		settings.db_set("license_expires_on", expires_at, update_modified=False)
+	if now_dt:
+		settings.db_set("license_last_checked", now_dt, update_modified=False)
+	_clear_license_cache()
+
+	return {
+		"valid": True,
+		"plan": verified_plan,
+		"status": "Active",
+		"expires_on": expires_at,
+		"message": _("License verified and activated successfully."),
+	}
+
+
+@frappe.whitelist()
+def refresh_license():
+	"""Verify the stored license key with ict_plans server and cache the signed token."""
+	frappe.only_for("System Manager")
+	return _perform_license_refresh()
+
+
+def scheduled_license_refresh():
+	"""Daily background refresh of stored license token. Fails softly during server outages."""
+	if not (hasattr(frappe, "db") and frappe.db and frappe.db.exists("DocType", "Inter Company Settings")):
+		return
+	try:
+		settings = frappe.get_single("Inter Company Settings")
+		if not settings.get_password("license_key", raise_exception=False):
+			return
+		if not get_license_server_url(settings):
+			return
+		_perform_license_refresh()
+	except Exception as exc:
+		err_msg = str(exc)
+		if callable(getattr(frappe, "logger", None)):
+			frappe.logger().warning(f"[ICT] Scheduled license refresh failed: {err_msg}")
+
+
 @frappe.whitelist()
 def get_plan_info():
 	"""Return active plan and feature summary for authenticated Desk users."""
@@ -377,6 +682,7 @@ def get_plan_info():
 		"plan": plan,
 		"price_usd": limits["price_usd"],
 		"max_linked_companies": limits["max_linked_companies"],
+		"license_enforced": bool(get_license_public_key()),
 		"features": {
 			"multi_currency": limits["multi_currency"],
 			"transfer_pricing": limits["transfer_pricing"],
