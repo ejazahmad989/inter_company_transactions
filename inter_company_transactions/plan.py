@@ -216,8 +216,9 @@ def get_license_server_url(settings_doc=None):
 		val = conf.get("ict_license_server_url")
 		if val and str(val).strip():
 			candidates.append(str(val).strip())
-	if DEFAULT_LICENSE_SERVER_URL and DEFAULT_LICENSE_SERVER_URL.strip():
-		candidates.append(DEFAULT_LICENSE_SERVER_URL.strip())
+	default_server_url = DEFAULT_LICENSE_SERVER_URL.strip() if isinstance(DEFAULT_LICENSE_SERVER_URL, str) else ""
+	if default_server_url:
+		candidates.append(default_server_url)
 
 	for raw in candidates:
 		candidate = raw if "://" in raw else f"https://{raw}"
