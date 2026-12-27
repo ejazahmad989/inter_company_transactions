@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import ast
+from contextlib import contextmanager
 import re
 import sys
 
@@ -19,6 +20,44 @@ def _facade_fn(name, fallback):
 	mod = sys.modules.get(_FACADE_MODULE)
 	fn = getattr(mod, name, None) if mod is not None else None
 	return fn if fn is not None else fallback
+
+
+@contextmanager
+def _run_as_system_sync():
+	"""Temporarily elevate to Administrator during authorized cross-company mirror operations.
+
+	ERPNext v16's party.py checks Account select/read permissions against frappe.session.user
+	even when ignore_permissions and ignore_account_permission flags are set on the doc.
+	Only elevates for authenticated non-Guest, non-Administrator users after source document
+	authorization has already passed, and always restores the original user in finally.
+	"""
+	session = getattr(frappe, "session", None)
+	orig_user = getattr(session, "user", None) if session is not None else None
+	set_user_fn = getattr(frappe, "set_user", None)
+	should_switch = bool(
+		orig_user
+		and orig_user not in ("Administrator", "Guest")
+		and callable(set_user_fn)
+	)
+	if not should_switch:
+		yield orig_user
+		return
+	set_user_fn("Administrator")
+	try:
+		yield orig_user
+	finally:
+		set_user_fn(orig_user)
+
+
+def _restore_mirrored_doc_owner(doc, orig_user):
+	"""Keep owner attribution on a mirrored document matching the authenticated initiator."""
+	if not orig_user or orig_user in ("Administrator", "Guest") or not getattr(doc, "name", None):
+		return
+	try:
+		frappe.db.set_value(doc.doctype, doc.name, "owner", orig_user, update_modified=False)
+		doc.owner = orig_user
+	except Exception:
+		pass
 
 
 def _safe_flt(val, precision=None):

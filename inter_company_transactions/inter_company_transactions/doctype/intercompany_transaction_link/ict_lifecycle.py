@@ -16,6 +16,8 @@ from .ict_utils import (
 	_facade_fn,
 	_get_intercompany_settings,
 	_log_local_mirror_error,
+	_restore_mirrored_doc_owner,
+	_run_as_system_sync,
 )
 
 
@@ -208,59 +210,63 @@ def create_linked_documents(doc, method=None):
 			validate_required_parties(doc, mapping)
 			validate_intercompany_items(doc, mapping)
 
-			linked_doc = create_corresponding_document(doc, mapping, direction, settings=settings)
+			linked_doc = None
+			status_label = "draft"
+			with _run_as_system_sync() as orig_user:
+				linked_doc = create_corresponding_document(doc, mapping, direction, settings=settings)
+
+				if linked_doc:
+					linked_doc.company = target_comp
+					linked_doc.is_intercompany = 1
+					linked_doc.intercompany_linked_doc_doctype = doc.doctype
+					linked_doc.intercompany_linked_doc_name = doc.name
+					linked_doc.intercompany_linked_company = doc.company
+					linked_doc.intercompany_target_company = doc.company
+
+					if (
+						linked_doc.doctype in ("Sales Order", "Purchase Order", "Sales Invoice", "Purchase Invoice")
+						and settings.get("tax_handling_strategy") == "Apply Target Company Tax Templates"
+					):
+						try:
+							if hasattr(linked_doc, "set_taxes"):
+								linked_doc.set_taxes()
+						except Exception:
+							pass
+
+					_precalculate_mirrored_doc_totals(linked_doc)
+
+					linked_doc.flags.ignore_permissions = True
+					linked_doc.flags.ignore_mandatory = True
+					linked_doc.flags.ict_system_sync = True
+					linked_doc.insert(ignore_permissions=True, ignore_mandatory=True)
+					_restore_mirrored_doc_owner(linked_doc, orig_user)
+
+					created_targets.add(dedup_key)
+					create_document_reference(doc, linked_doc)
+
+					should_auto_submit = bool(cint(settings.get("auto_submit_target_doc"))) or not bool(
+						cint(mapping["mapping"].get("auto_create_draft", 1))
+					)
+					if should_auto_submit and hasattr(linked_doc, "submit") and linked_doc.docstatus == 0:
+						try:
+							if hasattr(frappe.db, "savepoint"):
+								frappe.db.savepoint("ict_auto_submit")
+							linked_doc.flags.ignore_permissions = True
+							linked_doc.flags.ict_system_sync = True
+							linked_doc.submit()
+							status_label = "submitted"
+						except Exception as sub_err:
+							if hasattr(frappe.db, "rollback"):
+								try:
+									frappe.db.rollback(save_point="ict_auto_submit")
+								except Exception:
+									pass
+							frappe.log_error(
+								f"Auto-submit kept {linked_doc.doctype} {linked_doc.name} as draft: {sub_err!s}",
+								"Inter Company Auto Submit",
+							)
 
 			if linked_doc:
-				linked_doc.company = target_comp
-				linked_doc.is_intercompany = 1
-				linked_doc.intercompany_linked_doc_doctype = doc.doctype
-				linked_doc.intercompany_linked_doc_name = doc.name
-				linked_doc.intercompany_linked_company = doc.company
-				linked_doc.intercompany_target_company = doc.company
-
-				if (
-					linked_doc.doctype in ("Sales Order", "Purchase Order", "Sales Invoice", "Purchase Invoice")
-					and settings.get("tax_handling_strategy") == "Apply Target Company Tax Templates"
-				):
-					try:
-						if hasattr(linked_doc, "set_taxes"):
-							linked_doc.set_taxes()
-					except Exception:
-						pass
-
-				_precalculate_mirrored_doc_totals(linked_doc)
-
-				linked_doc.flags.ignore_permissions = True
-				linked_doc.flags.ignore_mandatory = True
-				linked_doc.flags.ict_system_sync = True
-				linked_doc.insert(ignore_permissions=True, ignore_mandatory=True)
-
-				created_targets.add(dedup_key)
-				create_document_reference(doc, linked_doc)
-
-				should_auto_submit = bool(cint(settings.get("auto_submit_target_doc"))) or not bool(
-					cint(mapping["mapping"].get("auto_create_draft", 1))
-				)
-				status_label = "draft"
-				if should_auto_submit and hasattr(linked_doc, "submit") and linked_doc.docstatus == 0:
-					try:
-						if hasattr(frappe.db, "savepoint"):
-							frappe.db.savepoint("ict_auto_submit")
-						linked_doc.flags.ignore_permissions = True
-						linked_doc.flags.ict_system_sync = True
-						linked_doc.submit()
-						status_label = "submitted"
-					except Exception as sub_err:
-						if hasattr(frappe.db, "rollback"):
-							try:
-								frappe.db.rollback(save_point="ict_auto_submit")
-							except Exception:
-								pass
-						frappe.log_error(
-							f"Auto-submit kept {linked_doc.doctype} {linked_doc.name} as draft: {sub_err!s}",
-							"Inter Company Auto Submit",
-						)
-
 				frappe.msgprint(
 					_("Created {0} {1} {2} in company {3}").format(
 						status_label, linked_doc.doctype, linked_doc.name, linked_doc.company
@@ -661,7 +667,8 @@ def cancel_linked_documents(doc, method=None):
 			target_doc.flags.ignore_workflow = True
 			target_doc.flags.intercompany_auto_cancel = True
 
-			target_doc.cancel()
+			with _run_as_system_sync():
+				target_doc.cancel()
 
 			frappe.msgprint(
 				_("Cancelled {0} {1} in company {2} ({3} document)").format(

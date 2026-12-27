@@ -688,9 +688,14 @@
 						frm.script_manager.trigger('item_code', row.doctype, row.name);
 					}
 				}
-			}).finally(function() {
-				row._ict_healing_item = false;
-			});
+			}).then(
+				function() {
+					row._ict_healing_item = false;
+				},
+				function() {
+					row._ict_healing_item = false;
+				}
+			);
 		});
 	}
 

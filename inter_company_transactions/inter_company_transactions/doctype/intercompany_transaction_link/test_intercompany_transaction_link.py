@@ -5490,3 +5490,119 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 			frappe.in_test = orig_in_test
 			if getattr(frappe, "flags", None) is not None:
 				frappe.flags.in_test = orig_flags_in_test
+
+	def test_run_as_system_sync_and_mirror_owner_preservation(self):
+		"""Verify cross-company mirroring elevates only authenticated users, preserves owner, and restores session even on error."""
+		from unittest.mock import patch
+
+		from inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link import (
+			ict_lifecycle,
+			ict_utils,
+		)
+
+		session = frappe._dict({"user": "sales.user@example.com"})
+		user_history = []
+
+		def _fake_set_user(username):
+			user_history.append(username)
+			session.user = username
+
+		# 1. Guest is never elevated
+		session.user = "Guest"
+		with patch.object(frappe, "session", session, create=True), patch.object(
+			frappe, "set_user", _fake_set_user, create=True
+		):
+			with ict_utils._run_as_system_sync() as orig_user:
+				self.assertEqual(orig_user, "Guest")
+				self.assertEqual(session.user, "Guest")
+		self.assertEqual(user_history, [])
+
+		# 2. Authenticated non-admin user switches to Administrator during mirror & keeps owner
+		session.user = "sales.user@example.com"
+		observed = {}
+		set_value_calls = []
+
+		class _FakeLinkedDoc:
+			def __init__(self):
+				self.doctype = "Purchase Invoice"
+				self.name = "ACC-PINV-2026-0001"
+				self.company = "Company B"
+				self.docstatus = 0
+				self.owner = "Administrator"
+				self.flags = frappe._dict()
+
+			def insert(self, ignore_permissions=False, ignore_mandatory=False):
+				observed["insert_user"] = session.user
+				self.owner = session.user
+
+		fake_mapping = {
+			"mapping": frappe._dict({"main_company": "Company A", "auto_create_draft": 1}),
+			"company": "Company B",
+			"target_doctype": "Purchase Invoice",
+			"direction": "main_to_other",
+		}
+		fake_src = frappe._dict({
+			"doctype": "Sales Invoice",
+			"name": "ACC-SINV-2026-0001",
+			"company": "Company A",
+			"is_intercompany": 1,
+			"intercompany_target_company": "Company B",
+		})
+
+		def _fake_build(doc, mapping, direction, settings=None):
+			observed["build_user"] = session.user
+			return _FakeLinkedDoc()
+
+		with patch.object(frappe, "session", session, create=True), patch.object(
+			frappe, "set_user", _fake_set_user, create=True
+		), patch.object(
+			ict_lifecycle, "_get_intercompany_settings", return_value=frappe._dict({"enabled": 1, "auto_submit_target_doc": 0})
+		), patch.object(
+			ict_lifecycle, "find_applicable_mappings", return_value=[fake_mapping]
+		), patch.object(
+			ict_lifecycle, "validate_required_parties", return_value=None
+		), patch.object(
+			ict_lifecycle, "validate_intercompany_items", return_value=None
+		), patch.object(
+			ict_lifecycle, "create_corresponding_document", side_effect=_fake_build
+		), patch.object(
+			ict_lifecycle, "create_document_reference", return_value=None
+		), patch.object(
+			ict_lifecycle, "_precalculate_mirrored_doc_totals", return_value=None
+		), patch.object(
+			ict_lifecycle, "_log_local_mirror_error", return_value=None
+		), patch.object(
+			frappe.db, "exists", return_value=False
+		), patch.object(
+			frappe.db, "set_value", side_effect=lambda *args, **kwargs: set_value_calls.append(args)
+		), patch.object(
+			frappe, "msgprint", return_value=None
+		), patch("inter_company_transactions.plan.validate_doctype_for_plan", return_value=None), patch(
+			"inter_company_transactions.plan.validate_currency_pair_for_plan", return_value=None
+		), patch.object(
+			ict_lifecycle, "validate_intercompany_cross_currency_rate", return_value=None
+		):
+			ict_lifecycle.create_linked_documents(fake_src)
+
+		self.assertEqual(observed["build_user"], "Administrator")
+		self.assertEqual(observed["insert_user"], "Administrator")
+		self.assertEqual(session.user, "sales.user@example.com")
+		self.assertEqual(user_history, ["Administrator", "sales.user@example.com"])
+		self.assertEqual(
+			set_value_calls,
+			[("Purchase Invoice", "ACC-PINV-2026-0001", "owner", "sales.user@example.com")],
+		)
+
+		# 3. Session user is ALWAYS restored even when mirror insert raises
+		user_history.clear()
+		session.user = "sales.user@example.com"
+		with patch.object(frappe, "session", session, create=True), patch.object(
+			frappe, "set_user", _fake_set_user, create=True
+		):
+			with self.assertRaises(RuntimeError):
+				with ict_utils._run_as_system_sync():
+					self.assertEqual(session.user, "Administrator")
+					raise RuntimeError("boom")
+		self.assertEqual(session.user, "sales.user@example.com")
+		self.assertEqual(user_history, ["Administrator", "sales.user@example.com"])
+
