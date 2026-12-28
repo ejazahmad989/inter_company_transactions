@@ -13,6 +13,12 @@ def boot_session(bootinfo):
             if user_type == "Website User":
                 return
 
+        if callable(getattr(frappe, "has_permission", None)) and not (
+            frappe.has_permission("Intercompany Transaction Link", "read")
+            or frappe.has_permission("Company", "read")
+        ):
+            return
+
         cache = frappe.cache() if callable(getattr(frappe, "cache", None)) else None
         cached_map = cache.get_value("ict_intercompany_party_map") if cache else None
         if isinstance(cached_map, dict):
@@ -27,6 +33,9 @@ def boot_session(bootinfo):
         if cache and isinstance(party_map, dict):
             cache.set_value("ict_intercompany_party_map", party_map, expires_in_sec=300)
     except Exception as e:
+        perm_exc = getattr(frappe, "PermissionError", None)
+        if perm_exc and isinstance(e, perm_exc):
+            return
         frappe.log_error(f"Error in boot session: {e!s}", "Boot Session")
 
 

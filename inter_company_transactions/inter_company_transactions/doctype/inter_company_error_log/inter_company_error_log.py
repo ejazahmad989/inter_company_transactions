@@ -19,6 +19,8 @@ class InterCompanyErrorLog(Document):
 			frappe.throw(_("Source document {0} {1} no longer exists.").format(self.source_doctype, self.source_name))
 
 		source_doc = frappe.get_doc(self.source_doctype, self.source_name)
+		if getattr(frappe, "request", None) and callable(getattr(source_doc, "check_permission", None)):
+			source_doc.check_permission("read")
 
 		# Check if target company belongs to a remote federated site
 		from inter_company_transactions.sync import get_remote_site_for_company, push_document_to_remote_site

@@ -104,6 +104,10 @@ def intercompany_party_query_impl(doctype, txt, searchfield, start, page_len, fi
 	"""Filter Customer/Supplier dropdowns to active parties belonging to/allowed in selected company."""
 	if doctype not in ("Customer", "Supplier"):
 		return []
+	if callable(getattr(frappe, "has_permission", None)) and not (
+		frappe.has_permission(doctype, "select") or frappe.has_permission(doctype, "read")
+	):
+		return []
 
 	filters = frappe.parse_json(filters) if isinstance(filters, str) else (filters or {})
 	owner_company = (filters.get("company") or "").strip()
@@ -274,6 +278,10 @@ def intercompany_party_query_impl(doctype, txt, searchfield, start, page_len, fi
 def intercompany_account_query_impl(doctype, txt, searchfield, start, page_len, filters):
 	"""Filter Account dropdowns strictly to active non-group accounts belonging to selected company."""
 	if doctype != "Account":
+		return []
+	if callable(getattr(frappe, "has_permission", None)) and not (
+		frappe.has_permission("Account", "select") or frappe.has_permission("Account", "read")
+	):
 		return []
 
 	filters = frappe.parse_json(filters) if isinstance(filters, str) else (filters or {})

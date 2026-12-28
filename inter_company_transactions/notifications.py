@@ -6,10 +6,10 @@ def get_notification_config():
     return {
         "for_doctype": {
             "Inter Company Error Log": {
-                "status": "status"
+                "status": "Failed"
             },
             "Inter Company Dispute": {
-                "status": "status"
+                "status": ("in", ["Open", "Under Investigation"])
             }
         }
     }

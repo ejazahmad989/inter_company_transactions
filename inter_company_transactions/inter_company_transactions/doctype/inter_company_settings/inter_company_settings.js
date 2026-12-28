@@ -52,14 +52,15 @@ frappe.ui.form.on('Inter Company Settings', {
 				callback: function(r) {
 					if (r.message) {
 						let h = r.message;
+						let esc = frappe.utils.escape_html;
 						let msg = `
 							<div style="font-size: 13px;">
-								<p><b>Status:</b> <span class="badge ${h.status === 'Healthy' ? 'badge-success' : 'badge-warning'}">${h.status}</span></p>
-								<p><b>Total Companies:</b> ${h.total_companies} | <b>Active Links:</b> ${h.active_links}</p>
-								<p><b>Transfer Pricing Policies:</b> ${h.transfer_pricing_policies} | <b>Netting Cycles:</b> ${h.netting_cycles}</p>
-								<p><b>Elimination Runs:</b> ${h.elimination_runs} | <b>Open Disputes:</b> ${h.open_disputes}</p>
-								<p><b>Failed Errors:</b> ${h.error_log_count}</p>
-								${h.recommendations.length > 0 ? `<hr><b>Recommendations:</b><ul>${h.recommendations.map(x => `<li>${x}</li>`).join('')}</ul>` : ''}
+								<p><b>Status:</b> <span class="badge ${h.status === 'Healthy' ? 'badge-success' : 'badge-warning'}">${esc(String(h.status || ''))}</span></p>
+								<p><b>Total Companies:</b> ${cint(h.total_companies)} | <b>Active Links:</b> ${cint(h.active_links)}</p>
+								<p><b>Transfer Pricing Policies:</b> ${cint(h.transfer_pricing_policies)} | <b>Netting Cycles:</b> ${cint(h.netting_cycles)}</p>
+								<p><b>Elimination Runs:</b> ${cint(h.elimination_runs)} | <b>Open Disputes:</b> ${cint(h.open_disputes)}</p>
+								<p><b>Failed Errors:</b> ${cint(h.error_log_count)}</p>
+								${(h.recommendations || []).length > 0 ? `<hr><b>Recommendations:</b><ul>${h.recommendations.map(x => `<li>${esc(String(x))}</li>`).join('')}</ul>` : ''}
 							</div>
 						`;
 						frappe.msgprint({
@@ -192,33 +193,34 @@ function render_diagnostic_results_modal(diag) {
 		return `
 			<li style="margin-bottom: 8px; list-style: none; padding: 6px 10px; background: #f8fafc; border-radius: 4px; border-left: 4px solid ${s.status === 'Passed' ? '#10b981' : (s.status === 'Warning' ? '#f59e0b' : '#ef4444')};">
 				<div style="display: flex; justify-content: space-between; align-items: center;">
-					<b>${frappe.utils.escape_html(s.step)}</b>
-					<span class="badge ${badgeClass}">${s.status}</span>
+					<b>${frappe.utils.escape_html(String(s.step || ''))}</b>
+					<span class="badge ${badgeClass}">${frappe.utils.escape_html(String(s.status || ''))}</span>
 				</div>
 				<div style="font-size: 12px; color: #475569; margin-top: 3px;">
-					${frappe.utils.escape_html(s.details)}
+					${frappe.utils.escape_html(String(s.details || ''))}
 				</div>
 			</li>
 		`;
 	}).join('');
 
+	let esc = frappe.utils.escape_html;
 	let firewallHtml = '';
 	if (diag.firewall_commands && Object.keys(diag.firewall_commands).length > 0) {
 		let fw = diag.firewall_commands;
 		firewallHtml = `
 			<div style="margin-top: 15px; padding: 12px; background: #f1f5f9; border-radius: 6px; border: 1px solid #cbd5e1;">
-				<h5 style="margin-top: 0; margin-bottom: 8px; color: #1e293b;"><b>Firewall & Port Setup Commands (Port ${fw.port}):</b></h5>
+				<h5 style="margin-top: 0; margin-bottom: 8px; color: #1e293b;"><b>Firewall & Port Setup Commands (Port ${esc(String(fw.port || ''))}):</b></h5>
 				<p style="font-size: 12px; color: #64748b; margin-bottom: 8px;">
 					If connectivity timed out or was refused, execute the corresponding command on your destination server terminal:
 				</p>
 				<p style="font-size: 11px; margin-bottom: 2px;"><b>Ubuntu / Debian (UFW):</b></p>
-				<pre style="background: #0f172a; color: #38bdf8; padding: 6px 10px; border-radius: 4px; font-size: 12px; user-select: all;">${fw.ubuntu_ufw}</pre>
+				<pre style="background: #0f172a; color: #38bdf8; padding: 6px 10px; border-radius: 4px; font-size: 12px; user-select: all;">${esc(String(fw.ubuntu_ufw || ''))}</pre>
 				
 				<p style="font-size: 11px; margin-bottom: 2px; margin-top: 8px;"><b>CentOS / RHEL / AlmaLinux (Firewalld):</b></p>
-				<pre style="background: #0f172a; color: #38bdf8; padding: 6px 10px; border-radius: 4px; font-size: 12px; user-select: all;">${fw.centos_firewalld}</pre>
+				<pre style="background: #0f172a; color: #38bdf8; padding: 6px 10px; border-radius: 4px; font-size: 12px; user-select: all;">${esc(String(fw.centos_firewalld || ''))}</pre>
 				
 				<p style="font-size: 11px; margin-bottom: 2px; margin-top: 8px;"><b>AWS / Cloud Security Group:</b></p>
-				<code style="font-size: 11px; color: #334155;">${fw.aws_security_group}</code>
+				<code style="font-size: 11px; color: #334155;">${esc(String(fw.aws_security_group || ''))}</code>
 			</div>
 		`;
 	}
@@ -226,10 +228,10 @@ function render_diagnostic_results_modal(diag) {
 	let modalHtml = `
 		<div style="font-size: 13px;">
 			<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-				<span><b>Target URL:</b> <code>${frappe.utils.escape_html(diag.site_url)}</code></span>
-				<span><b>Overall Status:</b> <span class="badge ${diag.overall_status === 'Passed' ? 'badge-success' : 'badge-danger'}">${diag.overall_status}</span></span>
+				<span><b>Target URL:</b> <code>${esc(String(diag.site_url || ''))}</code></span>
+				<span><b>Overall Status:</b> <span class="badge ${diag.overall_status === 'Passed' ? 'badge-success' : 'badge-danger'}">${esc(String(diag.overall_status || ''))}</span></span>
 			</div>
-			${diag.latency_ms ? `<p style="margin-bottom: 10px; color: #059669;"><b>Measured Socket Latency:</b> ${diag.latency_ms} ms</p>` : ''}
+			${diag.latency_ms ? `<p style="margin-bottom: 10px; color: #059669;"><b>Measured Socket Latency:</b> ${esc(String(diag.latency_ms))} ms</p>` : ''}
 			<ul style="padding-left: 0; margin-bottom: 10px;">
 				${stepsHtml}
 			</ul>
