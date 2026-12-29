@@ -662,6 +662,131 @@ def refresh_license():
 	return _perform_license_refresh()
 
 
+def _has_active_paid_license(settings):
+	"""Return True if settings currently hold a valid non-trial Ed25519-signed license token."""
+	token = _read_stored_license_token()
+	if not token:
+		return False
+	pub_key = get_license_public_key()
+	if not pub_key:
+		return False
+	payload = verify_license_token(token, public_key_raw=pub_key)
+	if not payload:
+		return False
+	return not bool(payload.get("trial"))
+
+
+@frappe.whitelist()
+def start_free_trial(silent: int | bool = 0):
+	"""Request a one-time, Ed25519-signed 14-day Enterprise Free Trial token from ict_plans."""
+	frappe.only_for("System Manager")
+	is_silent = bool(int(silent or 0)) if str(silent).isdigit() else bool(silent)
+
+	settings = frappe.get_single("Inter Company Settings")
+	if _has_active_paid_license(settings):
+		return {
+			"valid": True,
+			"trial": False,
+			"plan": get_active_plan(),
+			"status": "Active",
+			"message": _("A paid license is already active on this site."),
+		}
+
+	existing_token = _read_stored_license_token()
+	pub_key = get_license_public_key()
+	if existing_token and pub_key:
+		existing_payload = verify_license_token(existing_token, public_key_raw=pub_key)
+		if existing_payload and existing_payload.get("trial"):
+			expires_on = str(settings.get("license_expires_on") or "")[:10]
+			return {
+				"valid": True,
+				"trial": True,
+				"plan": existing_payload["plan"],
+				"status": "Trial Active",
+				"expires_on": expires_on,
+				"message": _("Your 14-day free trial is already active."),
+			}
+
+	server_url = get_license_server_url(settings)
+	if not server_url:
+		if is_silent:
+			return {"valid": False, "trial": True, "plan": get_active_plan(), "status": "Not Configured", "message": ""}
+		frappe.throw(_("Please configure the License Server URL (or default server URL in plan.py)."))
+	origin = _validate_license_server_url(server_url)
+	site_origin = _get_current_site_origin()
+	if not site_origin:
+		if is_silent:
+			return {"valid": False, "trial": True, "plan": get_active_plan(), "status": "Site Unknown", "message": ""}
+		frappe.throw(_("Could not determine the current site URL for trial activation."))
+
+	import requests
+
+	try:
+		resp = requests.post(
+			f"{origin}/api/license/trial",
+			json={"site_url": site_origin},
+			timeout=10,
+			allow_redirects=False,
+			headers={"Accept": "application/json"},
+		)
+	except requests.RequestException as exc:
+		err_msg = str(exc)
+		if is_silent:
+			return {"valid": False, "trial": True, "plan": get_active_plan(), "status": "Unreachable", "message": err_msg}
+		frappe.throw(_("Could not reach the license server to start your free trial: {0}").format(err_msg))
+
+	try:
+		data = resp.json()
+	except Exception:
+		data = {}
+
+	now_dt = frappe.utils.now_datetime() if hasattr(frappe, "utils") else None
+	if resp.status_code != 200 or not data.get("valid") or not data.get("token"):
+		status_label = str(data.get("status") or ("Trial Used" if resp.status_code in (403, 409) else "Unavailable"))
+		reason = str(data.get("error") or _("Free trial could not be activated on this site."))
+		if resp.status_code in (403, 409):
+			settings.db_set("license_status", status_label, update_modified=False)
+			if now_dt:
+				settings.db_set("license_last_checked", now_dt, update_modified=False)
+		return {
+			"valid": False,
+			"trial": True,
+			"plan": get_active_plan(),
+			"status": status_label,
+			"message": reason,
+		}
+
+	token = str(data["token"])
+	if pub_key:
+		payload = verify_license_token(token, public_key_raw=pub_key, expected_site=site_origin)
+		if not payload:
+			if is_silent:
+				return {"valid": False, "trial": True, "plan": get_active_plan(), "status": "Invalid Signature", "message": ""}
+			frappe.throw(_("License server returned a trial token that failed signature verification."))
+		verified_plan = payload["plan"]
+	else:
+		verified_plan = normalize_plan_name(data.get("plan")) or PLAN_ENTERPRISE
+
+	expires_at = str(data.get("expires_at") or "")[:10]
+	settings.db_set("license_token", token, update_modified=False)
+	settings.db_set("license_plan", verified_plan, update_modified=False)
+	settings.db_set("license_status", "Trial Active", update_modified=False)
+	if expires_at:
+		settings.db_set("license_expires_on", expires_at, update_modified=False)
+	if now_dt:
+		settings.db_set("license_last_checked", now_dt, update_modified=False)
+	_clear_license_cache()
+
+	return {
+		"valid": True,
+		"trial": True,
+		"plan": verified_plan,
+		"status": "Trial Active",
+		"expires_on": expires_at,
+		"message": _("Your 14-day {0} free trial is now active!").format(verified_plan),
+	}
+
+
 def scheduled_license_refresh():
 	"""Daily background refresh of stored license token. Fails softly during server outages."""
 	if not (hasattr(frappe, "db") and frappe.db and frappe.db.exists("DocType", "Inter Company Settings")):
@@ -688,11 +813,28 @@ def get_plan_info():
 	plan = get_active_plan()
 	limits = get_plan_limits(plan)
 	allowed = limits.get("allowed_doctypes")
+	is_trial = False
+	license_status = ""
+	license_expires_on = ""
+	try:
+		token = _read_stored_license_token()
+		pub_key = get_license_public_key()
+		if token and pub_key:
+			payload = verify_license_token(token, public_key_raw=pub_key)
+			is_trial = bool(payload and payload.get("trial"))
+		if hasattr(frappe, "db") and frappe.db and frappe.db.exists("DocType", "Inter Company Settings"):
+			license_status = str(frappe.db.get_single_value("Inter Company Settings", "license_status") or "")
+			license_expires_on = str(frappe.db.get_single_value("Inter Company Settings", "license_expires_on") or "")[:10]
+	except Exception:
+		pass
 	return {
 		"plan": plan,
 		"price_usd": limits["price_usd"],
 		"max_linked_companies": limits["max_linked_companies"],
 		"license_enforced": bool(get_license_public_key()),
+		"is_trial": is_trial,
+		"license_status": license_status,
+		"license_expires_on": license_expires_on,
 		"features": {
 			"multi_currency": limits["multi_currency"],
 			"transfer_pricing": limits["transfer_pricing"],

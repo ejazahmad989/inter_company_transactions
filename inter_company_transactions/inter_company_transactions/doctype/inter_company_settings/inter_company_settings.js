@@ -8,6 +8,78 @@ frappe.ui.form.on('Inter Company Settings', {
 			frappe.set_route('inter-company-console');
 		}, __('Actions'));
 
+		const esc = frappe.utils.escape_html;
+		const statusVal = String(frm.doc.license_status || '').trim();
+		const hasToken = Boolean(frm.doc.license_token);
+		const hasKey = Boolean(frm.doc.license_key);
+
+		// Headline status banner for trial / active / unlicensed sites
+		if (frm.dashboard && typeof frm.dashboard.set_headline_alert === 'function') {
+			if (statusVal === 'Trial Active' && hasToken) {
+				const expText = frm.doc.license_expires_on ? ` (${esc(String(frm.doc.license_expires_on))})` : '';
+				frm.dashboard.set_headline_alert(
+					__('14-day {0} Free Trial is active{1}. Enter a paid license key before expiry to keep all features unlocked.', [
+						esc(String(frm.doc.license_plan || 'Enterprise')),
+						expText,
+					]),
+					'blue'
+				);
+			} else if (!hasToken && !hasKey && statusVal !== 'Trial Used') {
+				frm.dashboard.set_headline_alert(
+					__('No license activated yet. Click Actions → Start 14-Day Free Trial to unlock all Enterprise features instantly, or enter a paid license key below.'),
+					'orange'
+				);
+			}
+		}
+
+		// Start 14-Day Free Trial button (shown whenever not already on a paid license or exhausted trial)
+		if (!hasToken && !hasKey && statusVal !== 'Trial Used') {
+			frm.add_custom_button(__('Start 14-Day Free Trial'), function() {
+				frappe.call({
+					method: 'inter_company_transactions.plan.start_free_trial',
+					args: { silent: 0 },
+					freeze: true,
+					freeze_message: __('Activating your 14-day Enterprise free trial...'),
+					callback: function(r) {
+						if (r.message) {
+							const info = r.message;
+							frappe.msgprint({
+								title: __('14-Day Free Trial'),
+								indicator: info.valid ? 'green' : 'orange',
+								message: `
+									<div style="font-size: 13px;">
+										<p><b>${__('Plan')}:</b> ${esc(String(info.plan || 'Basic'))}</p>
+										<p><b>${__('Status')}:</b> ${esc(String(info.status || 'Unknown'))}</p>
+										${info.expires_on ? `<p><b>${__('Expires On')}:</b> ${esc(String(info.expires_on))}</p>` : ''}
+										${info.message ? `<p>${esc(String(info.message))}</p>` : ''}
+									</div>
+								`
+							});
+							frm.reload_doc();
+						}
+					}
+				});
+			}, __('Actions'));
+
+			// Safe one-time auto-activation on first visit (never loops, fails softly if server offline or endpoint not deployed yet)
+			if (!frm.is_new() && !statusVal && !window._ict_auto_trial_attempted && frappe.user.has_role('System Manager')) {
+				window._ict_auto_trial_attempted = true;
+				frappe.call({
+					method: 'inter_company_transactions.plan.start_free_trial',
+					args: { silent: 1 },
+					callback: function(r) {
+						if (r.message && r.message.valid && r.message.trial) {
+							frappe.show_alert({
+								message: __('14-day {0} Free Trial activated automatically!', [esc(String(r.message.plan || 'Enterprise'))]),
+								indicator: 'green'
+							}, 8);
+							frm.reload_doc();
+						}
+					}
+				});
+			}
+		}
+
 		// Verify / Refresh License against ict_plans server
 		frm.add_custom_button(__('Verify / Refresh License'), function() {
 			const callRefresh = () => {
@@ -18,16 +90,15 @@ frappe.ui.form.on('Inter Company Settings', {
 					callback: function(r) {
 						if (r.message) {
 							const info = r.message;
-							const esc = frappe.utils.escape_html;
 							frappe.msgprint({
 								title: __('License Verification'),
 								indicator: info.valid ? 'green' : 'orange',
 								message: `
 									<div style="font-size: 13px;">
-										<p><b>${__('Plan')}:</b> ${esc(info.plan || 'Basic')}</p>
-										<p><b>${__('Status')}:</b> ${esc(info.status || 'Unknown')}</p>
-										${info.expires_on ? `<p><b>${__('Expires On')}:</b> ${esc(info.expires_on)}</p>` : ''}
-										${info.message ? `<p>${esc(info.message)}</p>` : ''}
+										<p><b>${__('Plan')}:</b> ${esc(String(info.plan || 'Basic'))}</p>
+										<p><b>${__('Status')}:</b> ${esc(String(info.status || 'Unknown'))}</p>
+										${info.expires_on ? `<p><b>${__('Expires On')}:</b> ${esc(String(info.expires_on))}</p>` : ''}
+										${info.message ? `<p>${esc(String(info.message))}</p>` : ''}
 									</div>
 								`
 							});
