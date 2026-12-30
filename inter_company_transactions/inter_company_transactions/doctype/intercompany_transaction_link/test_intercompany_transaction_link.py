@@ -4656,7 +4656,20 @@ class TestIntercompanyTransactionLink(unittest.TestCase):
 		fake_cache.get_value.return_value = None
 		with patch.object(frappe, "session", frappe._dict({"user": "accountant@example.com"})), patch.object(
 			frappe.db, "get_value", return_value="System User"
-		), patch.object(frappe, "cache", return_value=fake_cache, create=True), patch(
+		), patch.object(frappe, "has_permission", return_value=False), patch.object(
+			frappe, "cache", return_value=fake_cache, create=True
+		), patch(
+			"inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link.get_intercompany_party_map",
+			return_value={"party_to_company": {"Cust B": "Co B"}},
+		) as mock_pm:
+			boot.boot_session(bootinfo)
+			mock_pm.assert_not_called()
+
+		with patch.object(frappe, "session", frappe._dict({"user": "accountant@example.com"})), patch.object(
+			frappe.db, "get_value", return_value="System User"
+		), patch.object(frappe, "has_permission", return_value=True), patch.object(
+			frappe, "cache", return_value=fake_cache, create=True
+		), patch(
 			"inter_company_transactions.inter_company_transactions.doctype.intercompany_transaction_link.intercompany_transaction_link.get_intercompany_party_map",
 			return_value={"party_to_company": {"Cust B": "Co B"}},
 		) as mock_pm:
